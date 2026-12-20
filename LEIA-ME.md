@@ -149,7 +149,6 @@ Pastas do PPSSPP que o Switch procura: `/switch/ppsspp-nx/PSP/SAVEDATA`, `/switc
 
 ## Limites desta versão
 
-- A atualização e a troca de capas no Switch só foram testadas com simulação.
 - Trocar o tipo de cofre começa um histórico novo; as versões antigas continuam no cofre antigo.
 - A conexão Wi-Fi com o PC usa código, mas não é criptografada. Use só na rede de casa.
 - A chave do SteamGridDB fica no diário do PC, dentro do cofre.
