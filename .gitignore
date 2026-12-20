@@ -1,0 +1,7 @@
+google.json
+client_secret*.json
+build/
+*.syso
+__pycache__/
+*.zip
+switch/romfs/en.txt

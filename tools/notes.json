@@ -1,0 +1,11 @@
+{
+ "version": "0.7.0",
+ "pt": [
+  "Avisa quando há versão nova e atualiza com a sua confirmação",
+  "Troca de capas direto no Switch (ZL)"
+ ],
+ "en": [
+  "Tells you when there is a new version and updates with your confirmation",
+  "Change covers right on the Switch (ZL)"
+ ]
+}
