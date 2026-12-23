@@ -2,10 +2,11 @@
 // Interface do SaveTide. Todo texto que vem de saves entra como texto puro (nunca como HTML).
 const T = new URLSearchParams(location.search).get('t') || '';
 let S = null, sel = null, filter = '', query = '', only = '', busy = 0, pulse = null;
+let order = (() => { try { return localStorage.getItem('order') || ''; } catch { return ''; } })(); // 'az' = ordem alfabética dentro do filtro
 const $ = q => document.querySelector(q);
 const ICON = {
   gear: 'M4 7h9M17 7h3M4 17h3M11 17h9M15 4.5v5M9 14.5v5', sync: 'M4 12a8 8 0 0 1 13.7-5.6L20 8.5M20 4v4.5h-4.5M20 12a8 8 0 0 1-13.7 5.6L4 15.5M4 20v-4.5h4.5',
-  up: 'M12 19V6M6.5 11 12 5.5 17.5 11', down: 'M12 5v13M6.5 13l5.5 5.5 5.5-5.5', pin: 'M9 4h6l-1 6 3.5 3.5h-11L10 10 9 4zM12 13.5V20', note: 'M5 19l1-4L16.5 4.5l3 3L9 18l-4 1z', trash: 'M5 7h14M10 7V4.5h4V7M7 7l1 12.5h8L17 7', back: 'M5 5v5h5M5.5 10A7.5 7.5 0 1 1 5 14.5',
+  up: 'M12 19V6M6.5 11 12 5.5 17.5 11', down: 'M12 5v13M6.5 13l5.5 5.5 5.5-5.5', pin: 'M9 4h6l-1 6 3.5 3.5h-11L10 10 9 4zM12 13.5V20', note: 'M5 19l1-4L16.5 4.5l3 3L9 18l-4 1z', trash: 'M5 7h14M10 7V4.5h4V7M7 7l1 12.5h8L17 7', back: 'M5 5v5h5M5.5 10A7.5 7.5 0 1 1 5 14.5', power: 'M12 3.5v7.5M7.2 6.4a7.5 7.5 0 1 0 9.6 0',
 };
 // ---------- idiomas ----------
 // Os textos aqui são em português; en.txt traz a tradução (o mesmo arquivo vale para o Switch).
@@ -91,7 +92,7 @@ function render() {
     el('div', {}, el('header', {}, logo(),
       el('button.btn.bare', { onclick: () => settings('switch') }, deviceLine()),
       btn(pending ? `Sincronizar tudo (${pending})` : 'Sincronizar tudo', syncAll, '.hot', 'sync'),
-      iconBtn('gear', 'Ajustes', () => settings('cofre'))), ...banners()),
+      iconBtn('gear', 'Ajustes', () => settings('cofre')), iconBtn('power', 'Encerrar o SaveTide', quit)), ...banners()),
     S.error ? el('div.empty', {}, el('h2', {}, 'Não consegui abrir o cofre'), el('p', {}, S.error), btn('Tentar de novo', () => work(() => load('refresh'))), ' ', btn('Mudar o cofre', () => settings('cofre')))
       : items.length ? el('div.two', {}, shelf(items), el('section.stage', { id: 'stage' })) : el('div.empty', {}, el('h2', {}, 'Nenhum save por aqui ainda'),
         el('p', {}, 'Confira se as pastas dos emuladores estão certas, ou envie um save pelo Switch.'), btn('Ver emuladores', () => settings('emuladores'), '.hot')));
@@ -128,14 +129,16 @@ function saveIcon(i) {
 }
 function shelf(items) {
   const emus = [...new Set(items.map(i => i.emu))], list = el('div.games');
-  const fill = () => list.replaceChildren(...items.filter(i => (!filter || i.emu === filter) && (!only || i.state !== 'synced') && i.title.toLowerCase().includes(query.toLowerCase())).map(i =>
+  const abc = (a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: 'base', numeric: true });
+  const fill = () => list.replaceChildren(...items.filter(i => (!filter || i.emu === filter) && (!only || i.state !== 'synced') && i.title.toLowerCase().includes(query.toLowerCase())).sort(order === 'az' ? abc : () => 0).map(i =>
     el('button.game.' + i.state, { 'aria-current': String(id(i) === sel), onclick: () => { sel = id(i); list.querySelectorAll('.game').forEach(g => g.setAttribute('aria-current', 'false')); ev(i).setAttribute('aria-current', 'true'); stage(); }, 'data-id': id(i) },
       cover(i), el('span', {}, el('b', {}, raw(i.title)), el('span.st', {}, el('i.dot'), SHORT[i.state])))));
   const ev = i => [...list.children].find(g => g.dataset.id === id(i));
   const pill = (txt, on, f) => el('button.pill', { 'aria-pressed': String(on), onclick: () => { f(); render(); } }, txt);
   fill(); if (!list.children.length) list.append(el('p', { style: 'color:var(--soft);padding:1rem' }, 'Nada com esse filtro.'));
   return el('div.shelf', {}, el('input', { type: 'search', placeholder: 'Buscar jogo', 'aria-label': 'Buscar jogo', value: query, oninput: e => { query = e.target.value; fill(); } }),
-    el('div.pills', {}, pill('Todos', !filter && !only, () => { filter = only = ''; }), pill('Pendentes', !!only, () => { only = only ? '' : '1'; }), emus.length > 1 ? emus.map(e => pill(emuName(e), filter === e, () => { filter = filter === e ? '' : e; })) : []), list);
+    el('div.pills', {}, pill('Todos', !filter && !only, () => { filter = only = ''; }), pill('Pendentes', !!only, () => { only = only ? '' : '1'; }), emus.length > 1 ? emus.map(e => pill(emuName(e), filter === e, () => { filter = filter === e ? '' : e; })) : [],
+      el('button.pill.order', { title: 'Ordem da lista', onclick: () => { order = order === 'az' ? '' : 'az'; try { localStorage.setItem('order', order); } catch {} render(); } }, order === 'az' ? 'A a Z' : 'Recentes')), list);
 }
 
 // ---------- jogo selecionado ----------
@@ -146,8 +149,8 @@ function stage() {
   const head = i.revs[0], cv = el('canvas'), me = S.config.deviceName;
   const pool = (x, name, big, sub, empty) => el('div.pool' + (empty ? '.empty' : ''), { style: `left:${x}` }, el('small', {}, name === me ? raw(name) : name), el('div.disp', {}, big), el('span', {}, sub));
   const tide = el('div.tide', { role: 'img', 'aria-label': SHORT[i.state] }, cv,
-    i.hasLocal ? pool('max(8.2rem,20%)', me, ago(i.localAt), when(i.localAt) + ', ' + size(i.localSize)) : pool('max(8.2rem,20%)', me, 'Vazio', i.here ? 'sem save deste jogo' : 'emulador sem pasta', true),
-    head ? pool('min(calc(100% - 8.2rem),80%)', 'Cofre', ago(head.savedAt), when(head.savedAt) + ', ' + size(head.size)) : pool('min(calc(100% - 8.2rem),80%)', 'Cofre', 'Vazio', 'nada enviado ainda', true));
+    i.hasLocal ? pool('max(min(8.2rem,24%),20%)', me, ago(i.localAt), when(i.localAt) + ', ' + size(i.localSize)) : pool('max(min(8.2rem,24%),20%)', me, i.emu === 'switch' ? 'No Switch' : 'Vazio', i.here ? 'sem save deste jogo' : i.emu === 'switch' ? 'jogo do próprio console' : 'emulador sem pasta', true),
+    head ? pool('min(max(calc(100% - 8.2rem),76%),80%)', 'Cofre', ago(head.savedAt), when(head.savedAt) + ', ' + size(head.size)) : pool('min(max(calc(100% - 8.2rem),76%),80%)', 'Cofre', 'Vazio', 'nada enviado ainda', true));
   const last = i.revs[0] ? `Última transferência: ${when(i.revs[0].createdAt)}, por ${i.revs[0].device}` : 'Nenhuma transferência ainda';
   const V = {
     synced: ['Tudo em dia', 'Este PC e o cofre têm exatamente o mesmo save.'],
@@ -157,8 +160,10 @@ function stage() {
     cloudOnly: ['Este jogo ainda não está neste PC', i.here ? 'Baixe para jogar aqui.' : `Primeiro escolha a pasta de saves do ${emuName(i.emu)}.`],
     conflict: ['Os dois lados mudaram', `Você jogou em ${me} e também em ${head?.device || t('outro dispositivo')} sem sincronizar. Escolha qual continua; o outro fica guardado no histórico.`],
   }[i.state];
+  const nat = i.emu === 'switch' && !i.here; // jogo do próprio Switch: o PC só guarda
+  if (nat) [V[0], V[1]] = ['Save de um jogo do Switch', 'O cofre guarda todas as versões deste jogo. Para trocar o save no console, use o SaveTide no Switch: Y mostra as versões.'];
   const send = (hot, t = 'Enviar para o cofre') => btn(t, () => act('push', i), hot ? '.hot' : '', 'up'), get = (hot, t = 'Baixar do cofre') => btn(t, () => act('pull', i), hot ? '.hot' : '', 'down');
-  const acts = !i.here ? [btn('Escolher pasta', () => settings('emuladores'), '.hot')] : {
+  const acts = nat ? [] : !i.here ? [btn('Escolher pasta', () => settings('emuladores'), '.hot')] : {
     synced: [], localNewer: [send(1), btn('Descartar e baixar do cofre', () => ask('Trocar pelo save do cofre?', 'O save mais recente deste PC vai para o histórico antes da troca.', 'Baixar', () => act('pull', i)), '.bare')],
     cloudNewer: [get(1)], localOnly: [send(1)], cloudOnly: [get(1)],
     conflict: [send(1, 'Continuar com o deste PC'), get(1, `Continuar com o do cofre (${head?.device})`)],
@@ -181,6 +186,7 @@ function noteFor(r, mark) {
   const inp = el('input', { value: r.note || '', maxLength: 120, placeholder: 'Ex.: antes do chefe final' });
   modal(el('h2', {}, 'Anotação'), inp, el('div.row', {}, btn('Cancelar', close, '.bare'), btn('Salvar', () => { close(); mark({ note: inp.value.trim() }, 'Anotação salva'); }, '.hot'))); inp.focus();
 }
+const quit = () => ask('Encerrar o SaveTide?', 'O Switch não vai conseguir conectar pelo Wi-Fi até você abrir de novo. Os saves não mudam.', 'Encerrar', () => work(() => api('quit'), 'Encerrado. Pode fechar a janela.'));
 const act = (p, i, rev = '') => work(async () => { try { await api(p, { emu: i.emu, key: i.key, rev }); } finally { await load(); } }, p === 'push' ? 'Save enviado para o cofre' : rev ? 'Versão restaurada' : 'Save baixado para este PC');
 const syncAll = () => work(async () => { const r = await api('sync'); await load(); r.errors.forEach(e => toast(e, true)); return r; }, r => {
   const p = []; if (r.sent) p.push(t(`${r.sent} enviado${r.sent > 1 ? 's' : ''}`)); if (r.received) p.push(t(`${r.received} baixado${r.received > 1 ? 's' : ''}`));
@@ -196,7 +202,7 @@ function runTide(cv, st, hasL, hasR) {
     const t = S.config.motion && !matchMedia('(prefers-reduced-motion:reduce)').matches ? (now - t0) / 1000 : 1.3, d = devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight, rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
     if (cv.width !== Math.round(w * d)) { cv.width = Math.round(w * d); cv.height = Math.round(h * d); }
     g.setTransform(d, 0, 0, d, 0, 0); g.clearRect(0, 0, w, h);
-    const R = Math.min(h * .44, w * .19), y = h / 2, xl = Math.max(8.2 * rem, w * .2), xr = w - xl;
+    const R = Math.min(h * .44, w * .19), y = h / 2, xl = Math.max(Math.min(8.2 * rem, w * .24), w * .2), xr = w - xl; // tela estreita: as poças não se encostam
     const grad = (x, c) => { const q = g.createLinearGradient(x - R, y - R, x + R, y + R); q.addColorStop(0, c[0]); q.addColorStop(1, c[1]); return q; };
     const blob = (x, ph, c, empty) => {
       g.beginPath(); for (let k = 0; k <= 72; k++) { const a = k / 72 * Math.PI * 2, r = R * (1 + .028 * Math.sin(3 * a + t * .9 + ph) + .02 * Math.sin(5 * a - t * .7 + ph)); g[k ? 'lineTo' : 'moveTo'](x + Math.cos(a) * r, y + Math.sin(a) * r); } g.closePath();
@@ -279,7 +285,7 @@ function googleFields(done, again) {
   box.append(el('details.steps', { open: !S.googleId }, el('summary', {}, 'Como conseguir o ID e a chave (uma vez só, uns 10 minutos, de graça)'), el('ol', {}, STEPS.map(([l, t, d]) => el('li', {}, el('div', {}, el('b', {}, t), el('span', {}, d)), btn('Abrir', () => work(() => api('link', { key: l })), '.sm'))))),
     el('div.field', {}, el('label', {}, 'ID do cliente'), i), el('div.field', {}, el('label', {}, 'Chave secreta do cliente'), k), btn('Entrar com o Google', () => go(true), '.hot')); return box;
 }
-const KINDS = { psp: 'Saves do PPSSPP (agrupa por código do jogo)', folders: 'Cada subpasta é um jogo', files: 'Cada arquivo é um jogo', single: 'A pasta inteira é um save só' };
+const KINDS = { psp: 'Saves do PPSSPP (agrupa por código do jogo)', folders: 'Cada subpasta é um jogo', files: 'Cada arquivo é um jogo', single: 'A pasta inteira é um save só', switch: 'Jogos do Switch (Ryujinx, Eden, Citron, yuzu)' };
 function emuFields(back) {
   const c = S.config, wrap = el('div'), set = (l, m) => save({ emulators: l }, m).then(back);
   for (const e of c.emulators || []) wrap.append(el('div.emu', {}, el('div', {}, el('b', {}, e.name + (e.enabled ? '' : ' (pausado)')), el('br'), el('small', {}, raw(e.path))), el('div', {},
@@ -290,7 +296,7 @@ function emuFields(back) {
   return wrap;
 }
 async function addEmu(back) {
-  const ps = await work(() => api('detect')); if (!ps) return; const have = new Set((S.config.emulators || []).map(e => e.id)), vault = Object.entries(S.emuNames).filter(([i]) => !have.has(i) && !ps.some(p => p.id === i));
+  const ps = await work(() => api('detect')); if (!ps) return; const have = new Set((S.config.emulators || []).map(e => e.id)), vault = Object.entries(S.emuNames).filter(([i]) => i !== 'switch' && !have.has(i) && !ps.some(p => p.id === i));
   const opts = [...ps.filter(p => !have.has(p.id)), ...vault.map(([i, n]) => ({ id: i, name: n + ' (já no cofre)', kind: 'folders' })), { id: '', name: 'Outro emulador...', kind: 'files' }];
   const s = el('select', { onchange: upd }, opts.map((o, i) => el('option', { value: i }, o.name))), n = el('input', { placeholder: 'Nome do emulador' }), k = el('select', {}, Object.entries(KINDS).map(([v, t]) => el('option', { value: v }, t))), f = el('div', {}, el('div.field', {}, el('label', {}, 'Nome'), n, el('small', {}, 'Use o mesmo nome em todos os dispositivos.')));
   function upd() { const o = opts[s.value]; f.hidden = !!o.id; k.value = o.kind; }
@@ -298,14 +304,17 @@ async function addEmu(back) {
     const o = opts[s.value], name = o.id ? o.name.replace(' (já no cofre)', '') : n.value.trim(), eid = o.id || name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''), kind = k.value; if (!eid) return toast('Dê um nome ao emulador', true);
     pickFolder('Pasta de saves do ' + name, o.found, p => save({ emulators: [...(S.config.emulators || []), { id: eid, name, kind, path: p, enabled: true }] }, name + ' adicionado').then(back), back, eid); }, '.hot'))); upd();
 }
-function switchFields(back) {
-  const l = S.lan, c = S.config;
-  if (c.vaultKind === 'webdav') return el('div', {}, el('p', {}, 'Seu cofre está numa nuvem WebDAV. No Switch, abra Ajustes, Nuvem WebDAV, e use o mesmo endereço, usuário e senha.'), devs(back));
-  return el('div', {}, l.on ? el('div', {}, S.googleApp && c.vaultKind === 'gdrive' ? el('div', {}, el('p', {}, 'No Switch, abra o SaveTide e aperte A para entrar com o Google. O Switch usa o seu Drive direto, sem depender deste PC.'), el('p', {}, 'Se o Switch pedir um código do PC, use este:')) : el('p', {}, c.vaultKind === 'gdrive' ? 'O Switch entra no seu Google Drive com login próprio. O PC só ajuda uma vez, para você não digitar o ID e a chave no console. No Switch, escolha "Google Drive", "Pegar do meu PC" e digite este código:' : 'No Switch, abra o SaveTide, escolha "Procurar meu PC" e digite este código:'), el('div.code', {}, raw(l.code.slice(0, 4) + ' ' + l.code.slice(4))),
+function switchFields(back) { // lista primeiro; o código do Wi-Fi só importa para quem conecta pelo PC
+  const l = S.lan, c = S.config, need = c.vaultKind === 'folder';
+  if (c.vaultKind === 'webdav') return el('div', {}, devs(back), el('p', { style: 'margin-top:1rem' }, 'Seu cofre está numa nuvem WebDAV. No Switch, abra Ajustes, Cofre, Conexão, Outra nuvem, e use o mesmo endereço, usuário e senha.'));
+  const wifi = el('div', {}, l.on ? el('div', {}, el('p', {}, need ? 'No Switch, abra o SaveTide, escolha "Procurar meu PC" e digite este código:' : 'O Switch entra no seu Google Drive com login próprio. Este código só serve se ele pedir "Pegar do meu PC", para não digitar o ID e a chave no console:'), el('div.code', {}, raw(l.code.slice(0, 4) + ' ' + l.code.slice(4))),
     el('p', {}, `Se ele não achar sozinho, digite o endereço ${l.ips[0] || '?'}:${l.port}. Os dois precisam estar no mesmo Wi-Fi. Se o Windows perguntar sobre o firewall, permita em redes privadas.`), btn('Trocar o código', () => ask('Trocar o código?', 'O Switch vai pedir o código novo na próxima vez.', 'Trocar', async () => { await work(() => api('newcode'), 'Código trocado'); await load(); back(); }), '.sm')) : el('p', {}, l.error || 'A conexão com o Switch está desligada ou o cofre ainda não foi escolhido.'),
-    el('div', { style: 'height:1.2rem' }), sw('lanOn', 'Permitir que dispositivos da rede conectem', 'Só aceita quem está no seu Wi-Fi e tem o código.', back), devs(back));
+    el('div', { style: 'height:1rem' }), sw('lanOn', 'Permitir que dispositivos da rede conectem', 'Só aceita quem está no seu Wi-Fi e tem o código.', back));
+  return el('div', {}, !need && S.googleApp && c.vaultKind === 'gdrive' && el('p', {}, 'No Switch, abra o SaveTide e aperte A para entrar com o Google. Ele usa o seu Drive direto, sem depender deste PC.'), devs(back),
+    el('details.steps', { open: need || !!l.error, style: 'margin-top:1.2rem' }, el('summary', {}, need ? 'Conectar o Switch pelo Wi-Fi' : 'Código do PC, pelo Wi-Fi'), wifi));
 }
-const devs = back => el('div', {}, el('h3', { style: 'margin:.6rem 0' }, 'Dispositivos neste cofre'), (S.devices || []).map(d => el('div.emu', {}, el('div', {}, el('b', {}, d.name + (d.me ? ' (este PC)' : '')), el('br'), el('small', {}, `Visto ${ago(d.updated)}, ${d.sent} envio${d.sent === 1 ? '' : 's'}`)), !d.me && btn('Remover', () => ask(`Remover ${d.name} do cofre?`, 'Os saves e as versões que ele enviou continuam no cofre. Se o SaveTide for aberto nele de novo, ele volta para a lista. Se você perdeu o dispositivo, tire também o acesso dele: ' + (S.config.vaultKind === 'gdrive' ? 'em myaccount.google.com/permissions (os outros vão pedir login outra vez).' : 'troque o código ou a senha do cofre.'), 'Remover', async () => { await work(async () => { await api('rmdevice', { id: d.id }); await load(); }, d.name + ' removido'); back(); }), '.sm.bare'))));
+const devName = d => d.name + ((S.devices || []).filter(x => x.name === d.name).length > 1 ? ` (${d.id.slice(0, 4).toUpperCase()})` : ''); // nomes iguais: o código curto separa
+const devs = back => el('div', {}, el('h3', { style: 'margin:.2rem 0 .7rem' }, 'Dispositivos neste cofre'), (S.devices || []).map(d => el('div.emu', {}, el('div', {}, el('b', {}, raw(devName(d))), d.me && el('span.tag', {}, 'este PC'), el('br'), el('small', {}, `Visto ${ago(d.updated)}, ${d.sent} envio${d.sent === 1 ? '' : 's'}`)), !d.me && btn('Remover', () => ask(`Remover ${devName(d)} do cofre?`, 'Os saves e as versões que ele enviou continuam no cofre. Se o SaveTide for aberto nele de novo, ele volta para a lista. Se você perdeu o dispositivo, tire também o acesso dele: ' + (S.config.vaultKind === 'gdrive' ? 'em myaccount.google.com/permissions (os outros vão pedir login outra vez).' : 'troque o código ou a senha do cofre.'), 'Remover', async () => { await work(async () => { await api('rmdevice', { id: d.id }); await load(); }, d.name + ' removido'); back(); }), '.sm.bare'))));
 function sw(key, t, d, back) { const on = !!S.config[key]; return el('button.sw', { type: 'button', role: 'switch', 'aria-checked': String(on), onclick: () => save({ [key]: !on }).then(back) }, el('i'), el('span', {}, el('b', {}, t), el('span', {}, d))); }
 // ---------- capas ----------
 let coverRun = false;
@@ -336,22 +345,22 @@ function coverFields(me) {
     : el('div', {}, el('p', {}, 'Conecte o SteamGridDB para baixar as capas. É grátis: entre no site com a conta Steam, gere a chave na página Preferências, API, e cole aqui. O Switch recebe a chave pelo cofre.'), el('div.field', {}, el('label', {}, 'Chave da API'), el('div.path', {}, k, btn('Abrir o site', () => work(() => api('link', { key: 'sgdb' }))), btn('Conectar', () => k.value.trim() ? link(k.value.trim()) : toast('Cole a chave primeiro', true), '.hot')))),
     el('b', {}, 'Miniaturas neste PC'), el('div.choice', {}, ch('v', 'Capa em pé', 'Como a caixa do jogo.'), ch('h', 'Capa deitada', 'Como na biblioteca da Steam.'), ch('save', 'Imagem do save', 'A imagem que o próprio jogo grava. Só o PPSSPP tem.')));
 }
-const TABS = { cofre: 'Cofre', switch: 'Dispositivos', emuladores: 'Emuladores', capas: 'Capas', som: 'Som', comportamento: 'Comportamento', aparencia: 'Aparência', sobre: 'Sobre' };
+const TABS = { cofre: 'Cofre', switch: 'Dispositivos', emuladores: 'Emuladores', capas: 'Capas', aparencia: 'Aparência e som', comportamento: 'Comportamento', sobre: 'Sobre' };
 let draft = null; // nome digitado e ainda não salvo
 function settings(tab) {
+  if (tab === 'som') tab = 'aparencia';
   const c = S.config, me = () => settings(tab), body = {
     cofre: () => [el('p', {}, 'O cofre guarda todas as versões dos seus saves, separadas por jogo.'), vaultFields(me, me), c.vaultKind === 'folder' && c.vaultPath && btn('Abrir a pasta', () => work(() => api('open')), '.sm')],
     switch: () => [switchFields(me)], emuladores: () => [el('p', {}, 'Diga onde cada emulador guarda os saves neste PC.'), emuFields(me)],
     capas: () => [coverFields(me)],
-    som: () => soundFields(me),
     comportamento: () => {
       const nm = el('input', { value: draft ?? c.deviceName, maxLength: 30, oninput: () => { draft = nm.value; ns.disabled = !nm.value.trim() || nm.value.trim() === S.config.deviceName; }, onkeydown: e => { if (e.key === 'Enter' && !ns.disabled) ns.click(); } }), ns = btn('Salvar', async () => { ns.disabled = true; if (await save({ deviceName: nm.value.trim() }, 'Nome salvo')) draft = null; else ns.disabled = false; }),  kp = el('select', { onchange: () => save({ keep: +kp.value }, 'Salvo').then(me) }, [[5, '5 versões'], [10, '10 versões'], [20, '20 versões'], [50, '50 versões'], [0, 'Todas, sem limite']].map(([v, t]) => el('option', { value: v, selected: c.keep === v }, t)));
       ns.disabled = !nm.value.trim() || nm.value.trim() === c.deviceName; return [el('div.field', {}, el('label', {}, 'Nome deste dispositivo'), el('div.path', {}, nm, ns)), el('div.field', {}, el('label', {}, 'Quantas versões guardar por jogo'), kp, el('small', {}, 'As mais antigas são apagadas a cada envio. Versões fixadas nunca são apagadas.')), sw('autoPush', 'Enviar sozinho', 'Manda para o cofre quando um save muda neste PC.', me), sw('autoPull', 'Baixar sozinho', 'Atualiza os saves deste PC quando o Switch envia algo novo. Nunca com o emulador aberto, nem quando os dois lados mudaram.', me), sw('background', 'Continuar ligado em segundo plano', 'Abre junto com o Windows e deixa o Switch conectar mesmo com a janela fechada.', me)];
     },
-    aparencia: () => [el('div.field', {}, el('b', {}, 'Idioma'), langPills(me)), el('div.field', {}, el('b', {}, 'Tema'), el('div.themes', {}, [['mare', 'Maré'], ['crepusculo', 'Crepúsculo'], ['mata', 'Mata'], ['espuma', 'Espuma']].map(([v, t]) => el('button', { type: 'button', 'aria-pressed': String(c.theme === v), onclick: () => save({ theme: v }).then(me) }, el('i', { 'data-theme': v }), t)))), sw('motion', 'Movimento', 'Anima o fundo e a corrente entre os saves.', me), sw('bigText', 'Letras maiores', 'Aumenta todos os textos.', me)],
-    sobre: () => [el('p', {}, `SaveTide ${S.version}, por Vencedo. Leva saves de emulador entre PC e Switch, com histórico.`), el('p', {}, 'Atalhos: F5 relê o cofre, Esc fecha janelas. No terminal, SaveTide.exe --help mostra os comandos.'), el('p', {}, btn('Buscar atualização', e => lookUpdate(e.currentTarget))), sw('updates', 'Avisar ao abrir quando houver versão nova', 'Consulta a página do SaveTide no GitHub. Nada é instalado sem a sua confirmação.', me), el('div', { style: 'height:1.2rem' }), btn('Encerrar o SaveTide', () => ask('Encerrar?', 'O Switch não vai conseguir conectar até você abrir de novo.', 'Encerrar', () => work(() => api('quit'), 'Encerrado. Pode fechar a janela.')))],
+    aparencia: () => [el('div.field', {}, el('b', {}, 'Idioma'), langPills(me)), el('div.field', {}, el('b', {}, 'Tema'), el('div.themes', {}, [['mare', 'Maré'], ['crepusculo', 'Crepúsculo'], ['mata', 'Mata'], ['espuma', 'Espuma']].map(([v, t]) => el('button', { type: 'button', 'aria-pressed': String(c.theme === v), onclick: () => save({ theme: v }).then(me) }, el('i', { 'data-theme': v }), t)))), sw('motion', 'Movimento', 'Anima o fundo e a corrente entre os saves.', me), sw('bigText', 'Letras maiores', 'Aumenta todos os textos.', me), el('div', { style: 'height:.4rem' }), ...soundFields(me)],
+    sobre: () => [el('p', {}, `SaveTide ${S.version}, por Vencedo. Leva saves de emulador entre PC e Switch, com histórico.`), el('p', {}, 'Atalhos: F5 relê o cofre, Esc fecha janelas. No terminal, SaveTide.exe --help mostra os comandos.'), el('p', {}, btn('Buscar atualização', e => lookUpdate(e.currentTarget))), sw('updates', 'Avisar ao abrir quando houver versão nova', 'Consulta a página do SaveTide no GitHub. Nada é instalado sem a sua confirmação.', me)],
   }[tab]();
-  const s = modal(el('div.tabs', {}, el('nav', {}, el('h2', {}, 'Ajustes'), Object.entries(TABS).map(([k, t]) => el('button', { type: 'button', 'aria-current': String(k === tab), onclick: () => { delete vaultFields.kind; draft = null; settings(k); } }, t))), el('div', {}, body)), el('div.row', {}, btn('Fechar', () => { draft = null; close(); }, '.hot')));
+  const s = modal(el('div.tabs', {}, el('nav', {}, el('h2', {}, 'Ajustes'), Object.entries(TABS).map(([k, t]) => el('button', { type: 'button', 'aria-current': String(k === tab), onclick: () => { delete vaultFields.kind; draft = null; settings(k); } }, t))), el('div.pane', {}, body)), el('div.row', {}, btn('Fechar', () => { draft = null; close(); }, '.hot')));
   s.classList.add('wide');
 }
 // ---------- atualização ----------

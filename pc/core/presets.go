@@ -128,6 +128,9 @@ var envRef = regexp.MustCompile(`%[^%\\/]+%`)
 
 // SavesInside aceita a pasta do próprio PPSSPP (ou do cartão de memória) e devolve a pasta de saves dentro dela.
 func SavesInside(id, p string) string {
+	if id == "switch" {
+		return SwitchBase(p)
+	}
 	sub := map[string]string{"ppsspp": "SAVEDATA", "ppsspp-states": "PPSSPP_STATE"}[id]
 	if sub == "" || strings.EqualFold(filepath.Base(p), sub) {
 		return p
@@ -170,6 +173,15 @@ func Presets() []Preset {
 			o := []string{docs("Dolphin Emulator", "GC"), appdata("APPDATA", "Dolphin Emulator", "GC")}
 			for _, d := range appDirs("dolphin") {
 				o = append(o, filepath.Join(d, "User", "GC"))
+			}
+			return o
+		}},
+		{ID: "switch", Name: "Jogos do Switch", Kind: KindSwitch, Procs: []string{"ryujinx", "yuzu", "eden", "citron", "sudachi", "suyu"}, Find: func() []string {
+			var o []string
+			for _, d := range switchRoots() {
+				if switchLayout(d) != "" {
+					o = append(o, d)
+				}
 			}
 			return o
 		}},

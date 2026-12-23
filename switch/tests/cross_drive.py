@@ -54,7 +54,7 @@ try:
     ch = api("sgimages", game={"id": 3, "name": "x"}); eq(api("sgpick", emu="ppsspp", key="DEMO10003", game={"id": 3, "name": "Crônicas do Farol II"}, v=ch["v"][2]["thumb"]), {"ok": True}, "PC escolhe capa à mão (webp)"); eq("DEMO10003 1" in sw("covers"), True, "Switch mostra a escolhida")
     eq("error" in api("sgpick", emu="ppsspp", key="DEMO10003", game={"id": 3, "name": "x"}, v="http://127.0.0.1:1/x"), True, "endereço de fora é recusado"); api("sgdrop", emu="ppsspp", key="DEMO10003"); eq("DEMO10003 0" in sw("covers"), True, "voltar à imagem do save vale nos dois")
     # capa escolhida no Switch
-    r = sw("choices", "Crônicas do Farol II").split("\n"); eq((r[0], len(r)), ("3 Crônicas do Farol II", 5), "Switch lista as opções"); eq(sw("pick", "ppsspp/DEMO10003", "3", "Crônicas do Farol II", "v", r[3]), "", "Switch troca a capa")
+    r = sw("choices", "Crônicas do Farol II").split("\n"); eq((r[0], len(r)), ("3 Crônicas do Farol II", 8), "Switch lista as opções (4 em pé, 2 animadas, 1 quadrada)"); eq(sw("pick", "ppsspp/DEMO10003", "3", "Crônicas do Farol II", "v", r[3]), "", "Switch troca a capa")
     api("refresh"); c = pc()["DEMO10003"]["cover"]; eq((c["game"], bool(c["v"] and c["h"])), (3, True), "PC recebe a capa escolhida, nos dois formatos"); eq("DEMO10003 1" in sw("covers"), True, "e o Switch mostra"); eq("imagem" in sw("pick", "ppsspp/DEMO10003", "3", "x", "v", "http://127.0.0.1:1/x"), True, "Switch recusa endereço de fora")
     eq(sw("drop", "ppsspp/DEMO10003"), "", "Switch volta à imagem do save"); api("refresh"); eq(pc()["DEMO10003"]["cover"]["off"], True, "e o PC também")
     # atualização

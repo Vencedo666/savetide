@@ -105,12 +105,14 @@ bool classify(const string& kind, const string& rel, string& key) {
         key = dir + n; return true;
     }
     if (kind == "single") { key = "tudo"; return true; }
+    if (kind == "switch") { key = ""; return true; } // o zip inteiro é de um jogo
     return false;
 }
 bool safeRel(const string& r) {
     if (r.empty() || r[0] == '/' || r.find_first_of(string("\\:\0", 3)) != string::npos) return false;
     size_t i = 0; while (true) { auto j = r.find('/', i); string p = r.substr(i, j == string::npos ? j : j - i); if (p.empty() || p == "." || p == "..") return false; if (j == string::npos) return true; i = j + 1; }
 }
+string nativeHash(const vector<File>& f, const vector<string>& h);
 static string treeHash(const vector<File>& f, const vector<string>& h) { Sha s; for (size_t i = 0; i < f.size(); i++) { string t = f[i].rel + "\n" + std::to_string(f[i].size) + "\n" + h[i] + "\n"; s.add(t.data(), t.size()); } return s.hex().substr(0, 32); }
 static void walk(const string& root, const string& rel, const std::function<void(const string&, struct stat&)>& f, int depth = 0) {
     if (depth > 12) throw Error("pastas demais dentro de " + root);
@@ -135,7 +137,11 @@ string sfoTitle(const Bytes& b) {
     }
     return "";
 }
+static std::map<string, string> hashes; static std::set<string> hashUsed; static bool hashDirty = false; static string hashFile; static std::mutex hashMu;
+void loadHashes(const string& dir) { std::lock_guard<std::mutex> g(hashMu); hashFile = dir + "/hashes.json"; json j = readSafe(hashFile); if (j.is_object()) for (auto& [k, v] : j.items()) if (v.is_string()) hashes[k] = v; }
+void saveHashes() { std::lock_guard<std::mutex> g(hashMu); if (!hashDirty || hashFile.empty()) return; json j = json::object(); for (auto& [k, v] : hashes) if (hashUsed.count(k)) j[k] = v; string s = j.dump(); try { writeFile(hashFile, s.data(), s.size()); hashDirty = false; } catch (const Error&) {} } // só o que ainda existe
 std::map<string, Local> scan(const Emulator& e) {
+    if (e.kind == "switch") return scanNative(e);
     if (!isDir(e.path)) throw Error("pasta não encontrada: " + e.path);
     recover(e.path);
     std::map<string, Local> out;
@@ -145,9 +151,11 @@ std::map<string, Local> scan(const Emulator& e) {
         vector<string> h;
         if (e.kind == "single") l.title = e.name; if (e.kind == "files") l.title = baseName(k);
         for (auto& f : l.files) {
-            string p = e.path + "/" + f.rel; auto b = readFile(p); f.size = b.size(); h.push_back(sha256hex(b.data(), b.size()));
+            string p = e.path + "/" + f.rel, n = lower(baseName(f.rel)), ck = p + "|" + std::to_string(f.size) + "|" + std::to_string(f.mtime); bool need = e.kind == "psp" && (n == "param.sfo" || n == "icon0.png");
+            auto c = hashes.find(ck); if (!need && f.mtime > 0 && c != hashes.end()) { h.push_back(c->second); hashUsed.insert(ck); l.size += f.size; l.savedAt = std::max(l.savedAt, f.mtime * 1000); continue; } // arquivo igual ao da última leitura
+            auto b = readFile(p); f.size = b.size(); h.push_back(sha256hex(b.data(), b.size())); if (f.mtime > 0 && std::llabs((int64_t)time(nullptr) - f.mtime) > 10) { string k2 = p + "|" + std::to_string(f.size) + "|" + std::to_string(f.mtime); hashes[k2] = h.back(); hashUsed.insert(k2); hashDirty = true; }
             l.size += f.size; l.savedAt = std::max(l.savedAt, f.mtime * 1000);
-            if (e.kind == "psp") { string n = lower(baseName(f.rel)); if (n == "param.sfo" && l.title == k) { string t = sfoTitle(b); if (!t.empty()) l.title = t; } if (n == "icon0.png" && l.icon.empty()) l.icon = p; }
+            if (e.kind == "psp") { if (n == "param.sfo" && l.title == k) { string t = sfoTitle(b); if (!t.empty()) l.title = t; } if (n == "icon0.png" && l.icon.empty()) l.icon = p; }
         }
         l.hash = treeHash(l.files, h);
     }
@@ -157,6 +165,10 @@ std::map<string, Local> scan(const Emulator& e) {
 // ---------- zip ----------
 static void w(Bytes& b, uint64_t v, int n) { while (n--) { b.push_back(v & 255); v >>= 8; } }
 Bytes pack(const Emulator& e, Local& l) {
+    if (e.kind == "switch") { // lê direto do sistema de saves do console
+        if ((size_t)l.size > nativeLimit()) throw Error("save grande demais para abrir agora. Abra o SaveTide segurando R ao iniciar um jogo, para ter mais memória");
+        NativeMount m(e.path, l.key); Emulator t = e; t.kind = "single"; t.path = m.root; return pack(t, l);
+    }
     Bytes out, cd; vector<string> h;
     for (auto& f : l.files) {
         Bytes d = readFile(e.path + "/" + f.rel), c; f.size = d.size(); h.push_back(sha256hex(d.data(), d.size()));
@@ -181,7 +193,7 @@ vector<NewFile> unpack(const string& kind, const string& key, const string& hash
         size_t m = le(&b[p + 10], 2), cs = le(&b[p + 20], 4), us = le(&b[p + 24], 4), nl = le(&b[p + 28], 2), xl = le(&b[p + 30], 2), cl = le(&b[p + 32], 2), lo = le(&b[p + 42], 4);
         if (b.size() - p - 46 < nl) throw bad(); string name((const char*)&b[p + 46], nl); p += 46 + nl + xl + cl;
         if (!name.empty() && name.back() == '/') continue;
-        string k; if (!safeRel(name) || !classify(kind, name, k) || k != key) throw Error("backup recusado: arquivo estranho no zip");
+        string k; if (!safeRel(name) || !classify(kind, name, k) || (kind != "switch" && k != key)) throw Error("backup recusado: arquivo estranho no zip");
         if (lo > b.size() || b.size() - lo < 30 || le(&b[lo], 4) != 0x04034b50) throw bad(); size_t d = lo + 30 + le(&b[lo + 26], 2) + le(&b[lo + 28], 2);
         if (d > b.size() || b.size() - d < cs || (total += us) > MAX_BLOB) throw bad();
         NewFile f; f.f = {name, (int64_t)us, 0}; f.data.resize(us);
@@ -226,6 +238,8 @@ void replace(const Emulator& e, const Local* old, const vector<NewFile>& files) 
     removeTree(tmp); removeTree(bak);
     if (old) for (auto& f : old->files) for (string d = dirName(f.rel); !d.empty(); d = dirName(d)) if (rmdir((e.path + "/" + d).c_str())) break;
 }
+
+string nativeHash(const vector<File>& f, const vector<string>& h) { return treeHash(f, h); }
 
 // ---------- rede ----------
 void netInit() { curl_global_init(CURL_GLOBAL_DEFAULT); }
@@ -314,16 +328,17 @@ vector<Found> Engine::discover() {
 // ---------- motor ----------
 template <class T> static T val(const json& j, const char* k, T d) { try { auto i = j.find(k); if (i != j.end() && !i->is_null()) return i->get<T>(); } catch (const json::exception&) {} return d; }
 Engine::Engine(string d) : dir(std::move(d)) {
+    nativeDir = dir; loadHashes(dir);
     mkdirs(dir); mkdirs(dir + "/icons"); json j = readSafe(dir + "/config.json"); if (!j.is_object()) j = json::object();
     cfg.deviceId = val<string>(j, "deviceId", ""); cfg.deviceName = val<string>(j, "deviceName", "Switch"); cfg.mode = val<string>(j, "mode", ""); cfg.url = val<string>(j, "url", ""); cfg.user = val<string>(j, "user", ""); cfg.pass = val<string>(j, "pass", ""); cfg.gId = val<string>(j, "googleId", ""); cfg.gSecret = val<string>(j, "googleSecret", ""); cfg.gRefresh = val<string>(j, "googleRefresh", ""); cfg.theme = val<string>(j, "theme", "mare"); cfg.thumb = val<string>(j, "thumb", "v"); cfg.lang = val<string>(j, "lang", "");
-    cfg.keep = val(j, "keep", 20); cfg.motion = val(j, "motion", true); cfg.music = val(j, "music", true); cfg.updates = val(j, "updates", true); cfg.volume = std::max(0, std::min(100, val(j, "volume", 40))); cfg.confirm = val(j, "confirm", true); cfg.syncOnOpen = val(j, "syncOnOpen", false);
+    cfg.keep = val(j, "keep", 20); cfg.motion = val(j, "motion", true); cfg.music = val(j, "music", true); cfg.updates = val(j, "updates", true); cfg.volume = std::max(0, std::min(100, val(j, "volume", 40))); cfg.confirm = val(j, "confirm", true); cfg.syncOnOpen = val(j, "syncOnOpen", false); cfg.bigText = val(j, "bigText", false); cfg.abc = val(j, "abc", false);
     if (j.contains("emulators") && j["emulators"].is_array()) for (auto& e : j["emulators"]) cfg.emus.push_back({val<string>(e, "id", ""), val<string>(e, "name", ""), val<string>(e, "kind", "files"), val<string>(e, "path", ""), val(e, "enabled", true)});
     bases = readSafe(dir + "/sync.json"); if (!bases.is_object()) bases = json::object();
     if (cfg.deviceId.empty()) { cfg.deviceId = newId(6); saveConfig(); } place = where();
 }
 string Engine::where() { string w; for (auto& x : {cfg.mode, cfg.url, cfg.user, cfg.pass, cfg.gId, cfg.gSecret, cfg.gRefresh, cfg.deviceId}) w += x + "\n"; return w; } // identifica o cofre em uso
 void Engine::saveConfig() {
-    json j = {{"deviceId", cfg.deviceId}, {"deviceName", cfg.deviceName}, {"mode", cfg.mode}, {"url", cfg.url}, {"user", cfg.user}, {"pass", cfg.pass}, {"googleId", cfg.gId}, {"googleSecret", cfg.gSecret}, {"googleRefresh", cfg.gRefresh}, {"theme", cfg.theme}, {"thumb", cfg.thumb}, {"lang", cfg.lang}, {"keep", cfg.keep}, {"motion", cfg.motion}, {"music", cfg.music}, {"volume", cfg.volume}, {"confirm", cfg.confirm}, {"syncOnOpen", cfg.syncOnOpen}, {"updates", cfg.updates}, {"emulators", json::array()}};
+    json j = {{"deviceId", cfg.deviceId}, {"deviceName", cfg.deviceName}, {"mode", cfg.mode}, {"url", cfg.url}, {"user", cfg.user}, {"pass", cfg.pass}, {"googleId", cfg.gId}, {"googleSecret", cfg.gSecret}, {"googleRefresh", cfg.gRefresh}, {"theme", cfg.theme}, {"thumb", cfg.thumb}, {"lang", cfg.lang}, {"keep", cfg.keep}, {"motion", cfg.motion}, {"music", cfg.music}, {"volume", cfg.volume}, {"confirm", cfg.confirm}, {"syncOnOpen", cfg.syncOnOpen}, {"updates", cfg.updates}, {"bigText", cfg.bigText}, {"abc", cfg.abc}, {"emulators", json::array()}};
     for (auto& e : cfg.emus) j["emulators"].push_back({{"id", e.id}, {"name", e.name}, {"kind", e.kind}, {"path", e.path}, {"enabled", e.enabled}});
     string s = j.dump(1, ' ', false, json::error_handler_t::replace); writeFile(dir + "/config.json", s.data(), s.size()); string w = where(); if (w != place) { made.clear(); drive.reset(); place = w; } // mudar o tema não refaz o login
 }
@@ -369,6 +384,26 @@ void Engine::merge() {
 }
 void Engine::scanAll() { locals.clear(); errs.clear(); for (auto& e : cfg.emus) if (e.enabled) { progress("Lendo saves do " + e.name); try { locals[e.id] = scan(e); } catch (const Error& x) { errs[e.id] = x.what(); locals.erase(e.id); } } }
 void Engine::refresh() { progress("Abrindo o cofre"); open(); scanAll(); }
+void Engine::openVault() { progress("Abrindo o cofre"); open(); }
+void Engine::scanEmu(const Emulator& e) { progress("Lendo saves do " + e.name); errs.erase(e.id); try { locals[e.id] = scan(e); } catch (const Error& x) { errs[e.id] = x.what(); locals.erase(e.id); } }
+void Engine::rescan(const string& id) { if (auto e = emu(id)) { Emulator c = *e; scanEmu(c); } }
+// Cópia do cofre e do que foi lido no cartão, para a lista aparecer na hora na próxima abertura.
+// Não guarda senha nem token: só um resumo de qual cofre é, para não misturar cofres.
+static string tagOf(const string& w) { return sha256hex(w.data(), w.size()).substr(0, 16); }
+void Engine::saveCache() {
+    if (vaultId.empty()) return; json j = {{"place", tagOf(place)}, {"vault", vaultId}, {"me", me}, {"journals", json::array()}, {"locals", json::object()}, {"errors", errs}};
+    for (auto& o : journals) j["journals"].push_back(o.raw);
+    for (auto& [e, ls] : locals) { json m = json::object(); for (auto& [k, l] : ls) { json fs = json::array(); for (auto& f : l.files) fs.push_back({f.rel, f.size, f.mtime}); m[k] = {{"t", l.title}, {"h", l.hash}, {"i", l.icon}, {"s", l.size}, {"a", l.savedAt}, {"f", fs}}; } j["locals"][e] = m; }
+    string t = j.dump(-1, ' ', false, json::error_handler_t::replace); try { writeFile(dir + "/cofre.json", t.data(), t.size()); } catch (const Error&) {} saveHashes();
+}
+bool Engine::loadCache() {
+    json j = readSafe(dir + "/cofre.json"); if (!j.is_object() || val<string>(j, "place", "") != tagOf(place) || val<string>(j, "vault", "").empty() || !j["me"].is_object()) return false;
+    try { vaultId = j["vault"]; me = j["me"]; journals.clear(); for (auto& r : j["journals"]) { Journal o; o.raw = r; o.id = val<string>(r, "id", ""); o.name = val<string>(r, "name", "?"); journals.push_back(o); }
+        locals.clear(); errs.clear(); std::set<string> on; for (auto& e : cfg.emus) if (e.enabled) on.insert(e.id);
+        for (auto& [e, m] : j["locals"].items()) if (on.count(e)) { auto& ls = locals[e]; for (auto& [k, l] : m.items()) { Local x; x.key = k; x.title = val<string>(l, "t", k); x.hash = val<string>(l, "h", ""); x.icon = val<string>(l, "i", ""); x.size = val<int64_t>(l, "s", 0); x.savedAt = val<int64_t>(l, "a", 0); for (auto& f : l["f"]) if (f.is_array() && f.size() == 3) x.files.push_back({f[0], f[1], f[2]}); ls[k] = x; } }
+        if (j["errors"].is_object()) for (auto& [e, v] : j["errors"].items()) if (on.count(e) && v.is_string()) errs[e] = v;
+        merge(); return true; } catch (const json::exception&) { vaultId.clear(); return false; }
+}
 void Engine::testConnection() { open(); }
 State Engine::compare(const string& k, const string& l) {
     auto i = items.find(k); if (i == items.end() || i->second.empty()) return LocalOnly; if (l.empty()) return CloudOnly; string h = i->second[0].hash, b = baseHash(k);
@@ -380,8 +415,8 @@ Model Engine::model() {
     for (auto& p : presets()) m.emuNames[p.id] = p.name;
     auto own = [](const json& j) { int n = 0; if (j.contains("revs") && j["revs"].is_array()) for (auto& r : j["revs"]) n += !r.contains("by"); return n; }; // sem contar as herdadas de dispositivos removidos
     auto named = [&](const json& j, const char* k) { if (j.contains(k) && j[k].is_array()) for (auto& e : j[k]) { string id = val<string>(e, "id", ""); m.emuKinds[id] = val<string>(e, "kind", "files"); if (!m.emuNames.count(id)) m.emuNames[id] = val<string>(e, "name", id); } };
-    m.devices.push_back({cfg.deviceName, val<int64_t>(me, "updated", 0), true, own(me)});
-    for (auto& j : journals) { m.devices.push_back({j.name, val<int64_t>(j.raw, "updated", 0), false, own(j.raw)}); named(j.raw, "emulators"); } named(me, "more"); for (auto& j : journals) named(j.raw, "more");
+    m.covers = !sgKey.empty(); m.coverKey = sgKey; m.devices.push_back({cfg.deviceId, cfg.deviceName, val<int64_t>(me, "updated", 0), true, own(me)});
+    for (auto& j : journals) { m.devices.push_back({j.id, j.name, val<int64_t>(j.raw, "updated", 0), false, own(j.raw)}); named(j.raw, "emulators"); } named(me, "more"); for (auto& j : journals) named(j.raw, "more");
     for (auto& e : cfg.emus) m.emuNames[e.id] = e.name;
     for (auto& [e, k] : keys) {
         Item i; i.emu = e; i.key = i.title = k; string id = i.id(); const Local* l = nullptr; auto le = locals.find(e); i.here = le != locals.end(); if (i.here) { auto f = le->second.find(k); if (f != le->second.end()) l = &f->second; }
@@ -389,8 +424,9 @@ Model Engine::model() {
         string ci = dir + "/icons/" + e + "_" + slug(k) + ".png"; if (!i.revs.empty()) i.title = i.revs[0].title; if (exists(ci)) i.icon = ci;
         for (auto& v : i.revs) v.here = l && l->hash == v.hash;
         if (l) { i.hasLocal = true; i.localAt = l->savedAt; i.localSize = l->size; if (l->title != l->key) i.title = l->title; if (!l->icon.empty()) i.icon = l->icon; if (i.state == Synced) { i.localAt = i.revs[0].savedAt; setBase(id, l->hash); } }
-        else if (i.icon.empty() && !i.revs.empty()) for (auto& v : i.revs) if (!v.icon.empty()) { Bytes b; try { if (get(v.icon, b) && b.size() < (1 << 20)) { writeFile(ci, b.data(), b.size()); i.icon = ci; } } catch (const Error&) {} break; }
-        string cv = coverFor(id); if (!cv.empty()) i.icon = cv;
+        else if (i.icon.empty() && !i.revs.empty() && !noNet) for (auto& v : i.revs) if (!v.icon.empty()) { Bytes b; try { if (get(v.icon, b) && b.size() < (1 << 20)) { writeFile(ci, b.data(), b.size()); i.icon = ci; } } catch (const Error&) {} break; }
+        if (l && !l->icon.empty()) i.saveIcon = l->icon; else if (exists(ci)) i.saveIcon = ci; // imagem que o próprio jogo grava
+        i.coverName = coverName(id); string cv = coverFor(id); if (!cv.empty()) i.icon = cv;
         m.items.push_back(i);
     }
     auto nw = [](const Item& i) { return std::max(i.localAt, i.revs.empty() ? 0 : i.revs[0].savedAt); }; std::sort(m.items.begin(), m.items.end(), [&](const Item& a, const Item& b) { return nw(a) != nw(b) ? nw(a) > nw(b) : a.id() < b.id(); });
@@ -410,11 +446,12 @@ void Engine::pushInner(const string& en, const string& key, bool autoBak) {
 void Engine::add(Rev r) { me["revs"].push_back(fromRev(r)); try { saveJournal(); } catch (...) { me["revs"].erase(me["revs"].size() - 1); throw; } merge(); }
 Rev* Engine::find(const string& id) { for (auto& [k, v] : items) for (auto& r : v) if (r.id == id) return &r; return nullptr; }
 void Engine::pullInner(const string& en, const string& key, const string& id) {
-    auto e = emu(en); if (!e || !locals.count(en)) throw Error("escolha a pasta deste emulador primeiro"); string k = en + "/" + key; Rev* f = id.empty() ? (items[k].empty() ? nullptr : &items[k][0]) : find(id);
+    auto e = emu(en); if (!e || !locals.count(en)) throw Error(en == "switch" ? "ative os jogos do Switch em Ajustes, Emuladores" : "escolha a pasta deste emulador primeiro");
+    if (e->kind == "switch" && !locals[en].count(key)) throw Error("abra o jogo uma vez neste Switch, para ele criar o save; depois baixe daqui"); string k = en + "/" + key; Rev* f = id.empty() ? (items[k].empty() ? nullptr : &items[k][0]) : find(id);
     if (!f || f->emu != en || f->game != key) throw Error("versão não encontrada; atualize a lista"); Rev r = *f; Bytes z; if (!get(r.blob, z)) throw Error("o arquivo desta versão não está mais no cofre");
     auto files = unpack(e->kind, key, r.hash, z); auto li = locals[en].find(key); const Local* l = li == locals[en].end() ? nullptr : &li->second;
     if (l && l->hash != r.hash && std::none_of(items[k].begin(), items[k].end(), [&](const Rev& o) { return o.hash == l->hash; })) try { pushInner(en, key, true); } catch (const Error& x) { throw Error(string("não consegui guardar o save atual antes de trocar, então parei: ") + x.what()); }
-    replace(*e, l, files); setBase(k, r.hash);
+    if (e->kind == "switch") replaceNative(*e, key, files); else replace(*e, l, files); setBase(k, r.hash);
     if (items[k][0].hash != r.hash) { Rev n = r; n.createdAt = nowMs(); n.id = std::to_string(n.createdAt) + "-" + newId(4); n.seq = seq + 1; n.restoredFrom = r.id; n.autoBak = false; add(n); }
     locals[en] = scan(*e);
 }
@@ -424,12 +461,32 @@ void Engine::setMarks(const vector<string>& ids, std::function<void(Mark&)> fn) 
 }
 void Engine::mark(const string& id, std::function<void(Mark&)> f, bool del) { open(); Rev* r = find(id); if (!r) throw Error("versão não encontrada; atualize a lista"); if (del && items[r->emu + "/" + r->game][0].id == id) throw Error("esta é a versão atual; torne outra a atual antes de apagar"); setMarks({id}, [&](Mark& m) { if (f) f(m); if (del) m.deleted = true; }); }
 void Engine::prune(const string& k) { if (cfg.keep <= 0) return; vector<string> ids; auto& v = items[k]; for (size_t i = cfg.keep; i < v.size(); i++) if (!v[i].mark.pinned) ids.push_back(v[i].id); if (!ids.empty()) setMarks(ids, [](Mark& m) { m.deleted = true; }); }
-void Engine::push(const string& e, const string& k) { refresh(); progress("Enviando o save"); pushInner(e, k, false); prune(e + "/" + k); }
-void Engine::pull(const string& e, const string& k, const string& r) { refresh(); progress("Baixando o save"); pullInner(e, k, r); }
-Result Engine::syncAll() {
-    refresh(); Result r; struct Job { string e, k; State s; }; vector<Job> js;
+// Só relê o cofre e o emulador do jogo: os outros não importam para esta troca.
+void Engine::push(const string& e, const string& k) { openVault(); rescan(e); progress("Enviando o save"); pushInner(e, k, false); prune(e + "/" + k); }
+void Engine::pull(const string& e, const string& k, const string& r) { openVault(); rescan(e); progress("Baixando o save"); pullInner(e, k, r); }
+// Tira outro dispositivo do cofre sem perder nada: versões, anotações e capas dele passam para o diário deste Switch.
+void Engine::removeDevice(const string& id) {
+    open(); if (id == cfg.deviceId) throw Error("este é o próprio Switch"); string file = "devices/" + id + ".json";
+    auto it = std::find_if(journals.begin(), journals.end(), [&](const Journal& j) { return j.id == id; }); if (it == journals.end()) throw Error("este dispositivo não está mais no cofre; atualize a lista");
+    json d = it->raw; string name = it->name;
+    for (int t = 0;; t++) {
+        std::set<string> have; for (auto& r : me["revs"]) have.insert(val<string>(r, "id", ""));
+        if (d["revs"].is_array()) for (auto r : d["revs"]) if (!have.count(val<string>(r, "id", ""))) { if (!r.contains("by")) r["by"] = name; me["revs"].push_back(r); }
+        for (const char* k : {"marks", "covers"}) { if (!me[k].is_object()) me[k] = json::object(); if (d[k].is_object()) for (auto& [x, m] : d[k].items()) if (!me[k].contains(x) || val<int64_t>(m, "at", 0) > val<int64_t>(me[k][x], "at", 0)) me[k][x] = m; }
+        if (d["sgdb"].is_object() && (!me["sgdb"].is_object() || val<int64_t>(d["sgdb"], "at", 0) > val<int64_t>(me["sgdb"], "at", 0))) me["sgdb"] = d["sgdb"];
+        if (!me["more"].is_array()) me["more"] = json::array(); for (const char* k : {"emulators", "more"}) if (d[k].is_array()) for (auto& e : d[k]) { string eid = val<string>(e, "id", ""); if (std::none_of(me["more"].begin(), me["more"].end(), [&](const json& o) { return val<string>(o, "id", "") == eid; })) me["more"].push_back(e); }
+        saveJournal(); Bytes b; if (!get(file, b)) break; json now = json::parse(b.begin(), b.end(), nullptr, false); if (!now.is_object()) throw Error("não consegui conferir o diário do dispositivo; tente de novo");
+        if (val<int64_t>(now, "updated", 0) == val<int64_t>(d, "updated", 0) && now["revs"].size() == d["revs"].size()) { del(file); break; } // ele pode ter enviado algo enquanto isso
+        d = now; if (t > 3) throw Error("este dispositivo está sincronizando agora; tente de novo daqui a pouco");
+    }
+    journals.erase(std::find_if(journals.begin(), journals.end(), [&](const Journal& j) { return j.id == id; })); merge();
+}
+void Engine::setCoverKey(const string& key) { searchCoversWith(key, "zelda"); open(); me["sgdb"] = {{"key", key}, {"at", ++seq}}; saveJournal(); merge(); }
+Result Engine::syncAll(bool fresh, std::function<void(const string&)> onItem) {
+    auto isNative = [&](const string& id) { auto e = emu(id); return e && e->kind == "switch"; };
+    if (!fresh) refresh(); Result r; struct Job { string e, k; State s; }; vector<Job> js;
     for (auto& [e, ls] : locals) { std::set<string> ks; for (auto& [k, l] : ls) ks.insert(k); for (auto& [k, v] : items) if (starts(k, (e + "/").c_str()) && !v.empty()) ks.insert(k.substr(e.size() + 1)); for (auto& k : ks) js.push_back({e, k, compare(e + "/" + k, ls.count(k) ? ls[k].hash : "")}); }
-    js.erase(std::remove_if(js.begin(), js.end(), [&](const Job& j) { if (j.s == Conflict) r.conflicts++; return j.s == Synced || j.s == Conflict || (j.s == CloudOnly && !baseHash(j.e + "/" + j.k).empty()); }), js.end());
+    js.erase(std::remove_if(js.begin(), js.end(), [&](const Job& j) { if (j.s == Conflict) r.conflicts++; return j.s == Synced || j.s == Conflict || (j.s == CloudOnly && (!baseHash(j.e + "/" + j.k).empty() || isNative(j.e))); }), js.end()); // jogo do Switch sem save aqui: nada a fazer até ele ser aberto
     auto up = [](const Job& j) { return j.s == LocalNewer || j.s == LocalOnly; }; std::stable_partition(js.begin(), js.end(), up); // primeiro os envios, anotados numa gravação só
     int n = 0; hold = true; struct Off { Engine& e; ~Off() { e.hold = false; } } off{*this}; newBases.clear();
     auto done = [&] { if (!hold) return; flush(); };
@@ -438,6 +495,7 @@ Result Engine::syncAll() {
         progress(std::to_string(++n) + " de " + std::to_string(js.size()));
         try { if (up(j)) { pushInner(j.e, j.k, false); r.sent++; prune(j.e + "/" + j.k); } else { pullInner(j.e, j.k, ""); r.received++; } }
         catch (const Error& x) { r.errors.push_back(j.k + ": " + x.what()); }
+        if (onItem) { if (!up(j)) done(); onItem(j.e + "/" + j.k); } // a tela libera este jogo
     }
     done(); return r;
 }
@@ -446,6 +504,7 @@ Result Engine::syncAll() {
 // Para adicionar outro, basta uma linha. O id precisa ser igual ao do PC (pc/core/presets.go).
 const vector<Preset>& presets() {
     static const vector<Preset> p = {
+        {"switch", "Jogos do Switch", "switch", {}},
         {"ppsspp", "PPSSPP", "psp", {"/switch/ppsspp-nx/PSP/SAVEDATA", "/switch/ppsspp/config/ppsspp/PSP/SAVEDATA", "/switch/ppsspp/PSP/SAVEDATA", "/switch/PPSSPP/PSP/SAVEDATA", "/retroarch/cores/savefiles/PPSSPP/PSP/SAVEDATA", "/PSP/SAVEDATA"}},
         {"ppsspp-states", "PPSSPP save states", "psp", {"/switch/ppsspp-nx/PSP/PPSSPP_STATE", "/switch/ppsspp/config/ppsspp/PSP/PPSSPP_STATE", "/switch/ppsspp/PSP/PPSSPP_STATE"}},
         {"retroarch", "RetroArch", "files", {"/retroarch/cores/savefiles", "/retroarch/saves"}},

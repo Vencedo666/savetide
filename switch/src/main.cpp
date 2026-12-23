@@ -4,11 +4,14 @@
 #include <cstring>
 #include <ctime>
 #include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <set>
 #include "core.hpp"
 #include "gfx.hpp"
 using namespace gfx; using core::Item; using core::Rev; using core::Error; using std::function; using std::to_string;
 #ifndef VERSION
-#define VERSION "0.7.0"
+#define VERSION "0.9.1"
 #endif
 
 // ---------- temas (as mesmas cores do PC) ----------
@@ -39,12 +42,15 @@ struct Opt { string label; function<void()> f; }; struct Modal { string title, t
 static void ask(string t, string s, vector<Opt> o) { modals.push_back({std::move(t), std::move(s), std::move(o), 0, now}); }
 
 // Tarefas demoradas rodam em outra linha de execução para a tela nunca travar.
+// Quem mexe no motor segura engM. A verificação em segundo plano solta a trava entre uma etapa e outra.
+static std::recursive_mutex engM; static std::atomic<bool> wantEng{false};
 struct Job { function<void()> work; function<void()> done; string err; core::Model m; std::atomic<bool> fin{false}; bool ok = false, soft = false; SDL_Thread* th = nullptr; };
 static Job* job = nullptr; static std::mutex pm; static string progressText;
-static int jobMain(void* p) { auto j = (Job*)p; try { j->work(); j->ok = true; } catch (const std::exception& e) { j->err = e.what(); } catch (...) { j->err = "erro inesperado"; } if (!j->soft) try { j->m = eng->model(); } catch (...) {} j->fin = true; return 0; }
-static void lockExit(bool on) {
+static int jobMain(void* p) { auto j = (Job*)p; wantEng = true; std::lock_guard<std::recursive_mutex> g(engM); wantEng = false; try { j->work(); j->ok = true; } catch (const std::exception& e) { j->err = e.what(); } catch (...) { j->err = "erro inesperado"; } if (!j->soft) try { j->m = eng->model(); } catch (...) {} j->fin = true; return 0; }
+static void lockExit(bool on) { // não dorme nem fecha no meio de uma troca; vale enquanto houver alguma tarefa
+    static int n = 0; if (on ? n++ : --n) return;
 #ifdef __SWITCH__
-    if (on) appletLockExit(); else appletUnlockExit(); appletSetMediaPlaybackState(on); // não dorme nem fecha no meio de uma troca
+    if (on) appletLockExit(); else appletUnlockExit(); appletSetMediaPlaybackState(on);
 #endif
 }
 static void run(const string& label, function<void()> w, function<void()> d = [] {}, bool soft = false) {
@@ -52,20 +58,71 @@ static void run(const string& label, function<void()> w, function<void()> d = []
     job->th = SDL_CreateThreadWithStackSize(jobMain, "tarefa", 2 << 20, job); if (!job->th) { jobMain(job); }
 }
 static std::atomic<bool> stopJob{false}; static bool canStop = false, coversTried = false;
-static string selId; static vector<int> shown;
-static void refilter() { shown.clear(); for (size_t i = 0; i < model.items.size(); i++) if (emuFilter.empty() || model.items[i].emu == emuFilter) shown.push_back(i); sel = 0; for (size_t i = 0; i < shown.size(); i++) if (model.items[shown[i]].id() == selId) sel = i; if (!shown.empty()) selId = model.items[shown[sel]].id(); }
-// Busca sozinho, uma vez por abertura, as capas que faltam. B interrompe.
-static void autoCovers() {
-    if (coversTried || !loaded || !failure.empty() || eng->cfg.thumb == "save" || eng->coverTodo().empty()) return; coversTried = true; auto n = std::make_shared<int>(0); stopJob = false;
-    run("Buscando capas", [n] { *n = eng->fetchCovers([] { return stopJob.load(); }); }, [n] { if (*n) toast(*n == 1 ? "1 capa nova" : to_string(*n) + " capas novas"); }); canStop = true;
+static string selId; static vector<int> shown; static const string PEND = "\x01"; // filtro: só os pendentes
+static bool abcLess(const string& a, const string& b) { // sem diferença de maiúsculas; números em ordem natural (2 antes de 10)
+    size_t i = 0, j = 0; while (i < a.size() && j < b.size()) { unsigned char x = a[i], y = b[j]; if (isdigit(x) && isdigit(y)) { size_t i2 = i, j2 = j; while (i2 < a.size() && isdigit((unsigned char)a[i2])) i2++; while (j2 < b.size() && isdigit((unsigned char)b[j2])) j2++; long long p = std::stoll(a.substr(i, std::min<size_t>(i2 - i, 17))), q = std::stoll(b.substr(j, std::min<size_t>(j2 - j, 17))); if (p != q) return p < q; i = i2; j = j2; continue; } x = tolower(x); y = tolower(y); if (x != y) return x < y; i++; j++; }
+    return a.size() - i < b.size() - j;
 }
+static void refilter() { shown.clear(); for (size_t i = 0; i < model.items.size(); i++) { auto& it = model.items[i]; if (emuFilter.empty() || (emuFilter == PEND ? it.state != core::Synced : it.emu == emuFilter)) shown.push_back(i); }
+    if (eng->cfg.abc) std::stable_sort(shown.begin(), shown.end(), [](int a, int b) { return abcLess(model.items[a].title, model.items[b].title); }); sel = 0; for (size_t i = 0; i < shown.size(); i++) if (model.items[shown[i]].id() == selId) sel = i; if (!shown.empty()) selId = model.items[shown[sel]].id(); }
 static void pollJob() {
     if (!job || !job->fin) return; if (job->th) SDL_WaitThread(job->th, nullptr); lockExit(false); Job* j = job; job = nullptr;
     if (j->soft) { if (j->ok) j->done(); else toast(j->err, true); delete j; return; } // conexão e busca não mexem na lista
     if (j->ok) { model = j->m; loaded = true; failure.clear(); } else if (loaded) { model = j->m; toast(j->err, true); } else failure = j->err;
-    canStop = false; dropImages(); refilter(); rsel = 0; if (j->ok) j->done(); delete j; if (!job) autoCovers();
+    canStop = false; dropImages(); refilter(); rsel = 0; if (j->ok) j->done(); delete j;
 }
-static void reload() { run("Abrindo o cofre", [] { eng->refresh(); }); }
+
+// ---------- verificação em segundo plano ----------
+// A lista aparece na hora, com a cópia guardada no cartão. Depois o cofre e cada emulador são conferidos,
+// um de cada vez; só o que ainda não foi conferido fica travado. Ajustes, versões e capas seguem livres.
+struct Bg { SDL_Thread* th = nullptr; std::atomic<bool> fin{false}, sync{false}; bool covers = false; std::mutex m; bool has = false, vault = false, synced = false; core::Model next; std::set<string> wait, busy; string text, err; vector<string> notes; core::Result res; };
+static Bg* bg = nullptr; static bool bgAgain = false, bgAgainSync = false, everOk = false; static SDL_threadID bgTid = 0;
+static std::set<string> waitEmus, busyItems; static bool vaultOk = false; static string bgText, offlineMsg;
+static void bgPublish(Bg* b, function<void()> f = {}) { core::Model m = eng->model(); std::lock_guard<std::mutex> g(b->m); b->next = std::move(m); b->has = true; if (f) f(); }
+static int bgMain(void* p) {
+    auto b = (Bg*)p; bgTid = SDL_ThreadID(); vector<core::Emulator> emus; using G = std::lock_guard<std::recursive_mutex>;
+    { G g(engM); for (auto& e : eng->cfg.emus) if (e.enabled) emus.push_back(e); }
+    try { G g(engM); eng->openVault(); bgPublish(b, [b] { b->vault = true; }); }
+    catch (const std::exception& e) { std::lock_guard<std::mutex> g(b->m); b->err = e.what(); b->fin = true; return 0; }
+    for (auto& e : emus) { if (quitting) break; G g(engM); eng->scanEmu(e); bgPublish(b, [&] { b->wait.erase(e.id); }); }
+    { G g(engM); eng->saveCache(); }
+    if (b->sync && !quitting) { G g(engM); { std::lock_guard<std::mutex> l(b->m); b->text = "Sincronizando"; } // trava só os jogos que vão mudar
+        { core::Model m = eng->model(); std::lock_guard<std::mutex> l(b->m); for (auto& i : m.items) if (i.here && i.state != core::Synced && i.state != core::Conflict) b->busy.insert(i.id()); }
+        try { b->res = eng->syncAll(true, [b](const string& id) { bgPublish(b, [&] { b->busy.erase(id); }); }); } catch (const std::exception& e) { b->res.errors.push_back(e.what()); }
+        bgPublish(b, [b] { b->busy.clear(); b->synced = true; }); eng->saveCache(); }
+    if (b->covers && !quitting) { G g(engM); { std::lock_guard<std::mutex> l(b->m); b->text = "Buscando capas"; } // para sozinha se a pessoa pedir outra coisa
+        try { int n = eng->coverTodo().empty() ? 0 : eng->fetchCovers([] { return wantEng.load() || quitting; }); if (n) bgPublish(b, [b, n] { b->notes.push_back(n == 1 ? "1 capa nova" : to_string(n) + " capas novas"); }); } catch (const std::exception&) {} }
+    b->fin = true; return 0;
+}
+static void startBg(bool sync = false, bool first = false) {
+    if (!eng->cfg.connected()) return; if (bg) { bgAgain = true; bgAgainSync |= sync; if (sync) bg->sync = true; return; }
+    bgAgain = bgAgainSync = false; bg = new Bg; bg->sync = sync; bg->covers = !coversTried && eng->cfg.thumb != "save"; coversTried = true; bg->text = "Abrindo o cofre";
+    for (auto& e : eng->cfg.emus) if (e.enabled) bg->wait.insert(e.id); waitEmus = bg->wait; busyItems.clear(); bgText = bg->text; if (first || !everOk) vaultOk = false; lockExit(true);
+    bg->th = SDL_CreateThreadWithStackSize(bgMain, "verifica", 2 << 20, bg); if (!bg->th) bgMain(bg);
+}
+static string syncSummary(const core::Result& r) { string s; auto add = [&](int n, const char* a, const char* b) { if (n) s += (s.empty() ? "" : ", ") + tr(to_string(n) + (n == 1 ? a : b)); }; add(r.sent, " enviado", " enviados"); add(r.received, " baixado", " baixados"); add(r.conflicts, " precisa da sua escolha", " precisam da sua escolha"); return s; }
+static vector<function<void()>> edits; // mudanças de ajustes que esperam a trava do motor
+static void rebuild();
+static void pollBg() {
+    if (!edits.empty() && engM.try_lock()) { auto e = std::move(edits); edits.clear(); for (auto& f : e) f(); engM.unlock(); rebuild(); }
+    if (!bg) return; bool fin = bg->fin, has; core::Model m; vector<string> notes;
+    { std::lock_guard<std::mutex> g(bg->m); has = bg->has; if (has) { m = std::move(bg->next); bg->has = false; } waitEmus = bg->wait; busyItems = bg->busy; if (bg->vault) vaultOk = everOk = true; bgText = bg->text; notes = std::move(bg->notes); bg->notes.clear(); }
+    if (has) { model = std::move(m); loaded = true; failure.clear(); offlineMsg.clear(); refilter(); if (auto it = shown.empty() ? nullptr : &model.items[shown[sel]]) rsel = std::min(rsel, std::max(0, (int)it->revs.size() - 1)); }
+    for (auto& n : notes) toast(n);
+    if (!fin) return; if (bg->th) SDL_WaitThread(bg->th, nullptr); lockExit(false); Bg* b = bg; bg = nullptr; bgTid = 0; waitEmus.clear(); busyItems.clear();
+    if (!b->err.empty()) { if (loaded) { offlineMsg = b->err; vaultOk = false; toast("Sem conexão com o cofre: " + tr(b->err), true); } else failure = b->err; } else dropImages();
+    if (b->synced) { for (auto& e : b->res.errors) toast(e, true); string s = syncSummary(b->res); if (!s.empty() || b->res.errors.empty()) toast(s.empty() ? "Tudo já estava em dia" : raw(s)); }
+    bool again = bgAgain || (bgAgainSync && !b->synced), s = bgAgainSync && !b->synced; delete b; if (again) startBg(s);
+}
+static void reload() { offlineMsg.clear(); startBg(false); }
+// Ajuste que o motor lê: espera a trava (no máximo o fim da etapa em andamento).
+static void engEdit(function<void()> f) { if (engM.try_lock()) { f(); engM.unlock(); } else { edits.push_back(std::move(f)); toast("Salvo. Vale assim que terminar de conferir"); } }
+static string emuName(const string& id);
+static string lockReason(const Item& i) { // "" = pode mexer neste jogo
+    if (!vaultOk) return offlineMsg.empty() ? "Conferindo o cofre" : "Sem conexão com o cofre. Abra a lista com ZR e escolha Atualizar";
+    if (waitEmus.count(i.emu)) return "Lendo os saves: " + emuName(i.emu);
+    if (busyItems.count(i.id())) return "Sincronizando este jogo"; return "";
+}
 
 // ---------- textos ----------
 static string when(int64_t ms) { bool en = lang::english; if (!ms) return en ? "never" : "nunca"; static const char* E[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}; static const char* M[] = {"jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"}; time_t t = ms / 1000; tm g{}; localtime_r(&t, &g); char b[64]; if (en) snprintf(b, 64, "%s %d, %d, %d:%02d %s", E[g.tm_mon], g.tm_mday, g.tm_year + 1900, g.tm_hour % 12 ? g.tm_hour % 12 : 12, g.tm_min, g.tm_hour < 12 ? "AM" : "PM"); else snprintf(b, 64, "%02d de %s. de %d, %02d:%02d", g.tm_mday, M[g.tm_mon], g.tm_year + 1900, g.tm_hour, g.tm_min); return b; }
@@ -88,11 +145,11 @@ static bool cancelled(const string& s) { return s == "\x01"; }
 static void doPush(const Item& i) { string e = i.emu, k = i.key; run("Enviando o save", [=] { eng->push(e, k); }, [] { toast("Save enviado para o cofre"); }); }
 static void doPull(const Item& i, const string& rev = "") { string e = i.emu, k = i.key; run("Baixando o save", [=] { eng->pull(e, k, rev); }, [rev] { history = false; toast(rev.empty() ? "Save baixado. Pode jogar!" : "Versão restaurada"); }); }
 static void confirm(const string& t, const string& s, const string& ok, function<void()> f) { if (!eng->cfg.confirm) return f(); ask(t, s, {{ok, f}, {"Cancelar", [] {}}}); }
-static void syncAll() { auto r = std::make_shared<core::Result>(); run("Sincronizando", [r] { *r = eng->syncAll(); }, [r] { string s; auto add = [&](int n, const char* a, const char* b) { if (n) s += (s.empty() ? "" : ", ") + tr(to_string(n) + (n == 1 ? a : b)); }; add(r->sent, " enviado", " enviados"); add(r->received, " baixado", " baixados"); add(r->conflicts, " precisa da sua escolha", " precisam da sua escolha"); for (auto& e : r->errors) toast(e, true); toast(s.empty() ? r->errors.empty() ? "Tudo já estava em dia" : "" : raw(s)); }); }
+static void syncAll() { if (!eng->cfg.connected()) return; if (bg) { bg->sync = true; bgAgainSync = true; return toast("Sincronizo tudo assim que terminar de conferir"); } startBg(true); }
 static bool easyLogin = false; // há cadastro do Google no cartão: o botão já leva direto ao login
 static void openSettings(); static void pageEmulators(); static void pageConnect();
 static void primary(const Item& i) {
-    if (!i.here) return pageEmulators(); string cloud = i.revs.empty() ? "" : i.revs[0].device;
+    if (!i.here) return pageEmulators(); string why = lockReason(i); if (!why.empty()) return toast(why + ". Um instante."); string cloud = i.revs.empty() ? "" : i.revs[0].device;
     switch (i.state) {
     case core::Synced: history = true; rsel = 0; break;
     case core::LocalNewer: case core::LocalOnly: doPush(i); break;
@@ -129,48 +186,93 @@ static void songStart() { // sem áudio disponível, o programa segue em silênc
 }
 static void songStop() { if (song.dev) SDL_CloseAudioDevice(song.dev); song.dev = 0; if (song.buf) SDL_FreeWAV(song.buf); song.buf = nullptr; }
 
-struct Row { string label, value; function<void()> f; bool flag = false; }; struct Page { string title, text; vector<Row> rows; string xLabel; function<void()> x; };
+struct Row { string label, value; function<void()> f; bool flag = false; }; struct Page { string title, text; vector<Row> rows; string xLabel; function<void()> x; vector<string> tabs; int tab = 0; function<void(int)> setTab; };
 struct Level { function<Page()> build; Page p; int sel = 0; Anim y, sc; }; static vector<Level> pages; static bool dirty = false;
 
+// Botão L ou R desenhado como no controle, para mostrar como passar de aba.
+static void badge(const char* b, float x, float y, function<void()> f) { box(x, y, 40, 30, 10, T->ink); text(raw(b), x + 20, y + 5, 16, T->deep, Bold, .5f); hit(x - 4, y - 6, 48, 42, std::move(f)); }
 // ---------- trocar a capa ----------
-struct Picker { bool on = false, tall = true, dead = false; string id, title; vector<std::pair<int64_t, string>> games; size_t game = 0; vector<string> urls; std::map<string, string> file; int sel = 0, page = 0; }; static Picker pk;
-static int perRow() { return pk.tall ? 6 : 4; } static int perPage() { return pk.tall ? 12 : 12; } static int onPage() { return std::max(0, std::min(perPage(), (int)pk.urls.size() - pk.page * perPage())); }
-static void pickPage(bool reloadList) { // busca a lista do jogo, se preciso, e baixa as miniaturas da página
-    auto urls = std::make_shared<vector<string>>(pk.urls); auto files = std::make_shared<std::map<string, string>>(pk.file); int64_t g = pk.games[pk.game].first; bool tall = pk.tall; int page = pk.page; stopJob = false;
-    run("Buscando capas", [=] { if (reloadList) *urls = eng->coverChoices(g, tall); size_t a = page * perPage(), b = std::min(urls->size(), a + perPage()); string last;
-        for (size_t k = a; k < b && !stopJob; k++) { { std::lock_guard<std::mutex> l(pm); progressText = "Baixando opções, " + to_string(k - a + 1) + " de " + to_string(b - a); } if (files->count((*urls)[k])) continue; try { string f = eng->coverOption((*urls)[k]); if (!f.empty()) (*files)[(*urls)[k]] = f; } catch (const Error& e) { last = e.what(); } }
-        if (files->empty() && !last.empty()) throw Error(last); }, [=] { pk.urls = *urls; pk.file = *files; pk.sel = 0; }, true); canStop = true;
+// Abre na hora. A busca, a lista e cada miniatura chegam em segundo plano, numa fila própria,
+// sem a janela de "aguarde": dá para navegar, trocar de formato ou de jogo enquanto carrega.
+struct Picker { bool on = false, searching = false; int tab = 0; string id, title, saveIcon, key, err; vector<std::pair<int64_t, string>> games; int game = -1; std::map<string, vector<string>> lists; std::set<string> listing; std::map<string, string> file; std::set<string> failed; int sel = 0; Anim sy; };
+static Picker pk; static std::recursive_mutex pkm; static std::atomic<int> pkGen{0};
+static struct { SDL_Thread* th = nullptr; std::mutex m; std::condition_variable cv; std::deque<std::pair<int, function<void()>>> q; bool quit = false; } pw;
+static int pwMain(void*) { while (true) { std::pair<int, function<void()>> t; { std::unique_lock<std::mutex> l(pw.m); pw.cv.wait(l, [] { return pw.quit || !pw.q.empty(); }); if (pw.quit) return 0; t = std::move(pw.q.front()); pw.q.pop_front(); } if (t.first == pkGen) try { t.second(); } catch (...) {} } }
+static void pwAdd(function<void()> f) { if (!pw.th) pw.th = SDL_CreateThreadWithStackSize(pwMain, "capas", 1 << 20, nullptr); std::lock_guard<std::mutex> l(pw.m); pw.q.push_back({pkGen.load(), std::move(f)}); pw.cv.notify_one(); }
+static void pwStop() { if (!pw.th) return; { std::lock_guard<std::mutex> l(pw.m); pw.quit = true; pw.q.clear(); pw.cv.notify_one(); } SDL_WaitThread(pw.th, nullptr); pw.th = nullptr; }
+static bool pkTall() { return pk.tab == 0; } static int pkCols() { return pkTall() ? 4 : 2; }
+static string pkKey() { return pk.game < 0 ? "" : to_string(pk.games[pk.game].first) + (pkTall() ? "v" : "h"); }
+static const vector<string>& pkList() { static const vector<string> none; auto i = pk.lists.find(pkKey()); return i == pk.lists.end() ? none : i->second; }
+static void pkThumbs() { // chamada com pkm travado
+    string dir = eng->dir; for (auto& u : pkList()) if (!pk.file.count(u) && !pk.failed.count(u)) pwAdd([u, dir] { string f; try { f = core::coverOptionAt(dir, u); } catch (...) {} std::lock_guard<std::recursive_mutex> l(pkm); if (f.empty()) pk.failed.insert(u); else pk.file[u] = f; });
 }
-static void pickSearch(const string& q) {
-    auto g = std::make_shared<vector<std::pair<int64_t, string>>>(); run("Buscando o jogo", [=] { *g = eng->searchCovers(q); }, [=] { if (g->empty()) return toast("Nada encontrado. Tente o nome em inglês.", true); int b = core::bestGame(q, *g); pk.games = *g; pk.game = b < 0 ? 0 : b; pk.urls.clear(); pk.page = pk.sel = 0; pk.on = true; pickPage(true); }, true);
+static void pkLoad() { // lista do jogo e formato escolhidos; chamada com pkm travado
+    if (pk.tab == 2 || pk.game < 0) return; string k = pkKey(); if (pk.lists.count(k)) return pkThumbs(); if (pk.listing.count(k)) return; pk.listing.insert(k); int64_t g = pk.games[pk.game].first; bool tall = pkTall(); string key = pk.key;
+    pwAdd([=] { vector<string> l; string err; try { l = core::coverChoicesFor(key, g, tall); } catch (const std::exception& e) { err = e.what(); } std::lock_guard<std::recursive_mutex> m(pkm); pk.listing.erase(k); pk.lists[k] = l; if (!err.empty()) pk.err = err; if (pkKey() == k) pkThumbs(); });
 }
-static void pickClose() { pk = {}; dropImages(); try { eng->clearOptions(); } catch (const Error&) {} }
+static void pkSearch(const string& q) { std::lock_guard<std::recursive_mutex> l(pkm); pkGen++; pk.searching = true; pk.err.clear(); string key = pk.key; int gen = pkGen;
+    pwAdd([=] { vector<std::pair<int64_t, string>> g; string err; try { g = core::searchCoversWith(key, q); } catch (const std::exception& e) { err = e.what(); }
+        std::lock_guard<std::recursive_mutex> m(pkm); if (gen != pkGen) return; pk.searching = false; pk.err = err; if (err.empty() && g.empty()) pk.err = "Nada encontrado com esse nome. Tente o nome em inglês com Y."; if (g.empty()) return; int b = core::bestGame(q, g); pk.games = g; pk.game = b < 0 ? 0 : b; pk.sel = 0; pkLoad(); }); }
+static void pkSwitch(int tab, int game) { std::lock_guard<std::recursive_mutex> l(pkm); if (tab == pk.tab && game == pk.game) return; pkGen++; pk.tab = tab; pk.game = game; pk.sel = 0; pk.err.clear(); pk.listing.clear(); pkLoad(); }
+static void pickClose() { std::lock_guard<std::recursive_mutex> l(pkm); pkGen++; string d = eng->dir; pwAdd([d] { core::removeTree(d + "/icons/opcoes"); }); dropImages(); pk = {}; } // miniaturas de opção não ficam no cartão
+static void connectCovers(); static void open(function<Page()> b); static void back(int n);
+static void pickGames() { // lista dos jogos achados, mais a busca por outro nome
+    open([] { Page p{"Qual é o jogo?", "As capas vêm do SteamGridDB. Se o jogo certo não aparece, busque pelo nome em inglês.", {}, "", {}}; std::lock_guard<std::recursive_mutex> l(pkm);
+        p.rows.push_back({"Buscar outro nome", "", [] { string q = keyboard("Nome do jogo", pk.game >= 0 ? pk.games[pk.game].second : pk.title, 80); if (cancelled(q) || q.empty()) return; back(1); pkSearch(q); }});
+        for (size_t k = 0; k < pk.games.size(); k++) p.rows.push_back({raw(pk.games[k].second), (int)k == pk.game ? "Escolhido" : "", [k] { back(1); pkSwitch(pk.tab, k); }}); return p; });
+}
 static void openPicker(const Item& i) {
-    if (!eng->hasCovers()) return ask("Falta conectar o SteamGridDB", "No PC, abra Ajustes, Capas, e cole a chave gratuita do site. Ela chega a este Switch pelo cofre; depois atualize com ZR.", {{"Entendi", [] {}}});
-    pk = {}; pk.tall = eng->cfg.thumb != "h"; pk.id = i.id(); pk.title = i.title; string q = eng->coverName(pk.id); if (q.empty()) q = core::coverQuery(i.title);
-    if (q.empty()) { q = keyboard("Nome do jogo", "", 80); if (cancelled(q) || q.empty()) return; } pickSearch(q);
+    if (!model.covers) return ask("Conectar o SteamGridDB", "As capas vêm do SteamGridDB, de graça. Conecte uma vez, aqui ou no PC; a chave vai pelo cofre para todos os dispositivos.", {{"Conectar agora", connectCovers}, {"Agora não", [] {}}});
+    { std::lock_guard<std::recursive_mutex> l(pkm); pkGen++; pk = {}; pk.on = true; pk.tab = eng->cfg.thumb == "h" ? 1 : 0; pk.id = i.id(); pk.title = i.title; pk.saveIcon = i.saveIcon; pk.key = model.coverKey; }
+    string q = i.coverName.empty() ? core::coverQuery(i.title) : i.coverName; if (q.empty()) { q = keyboard("Nome do jogo", "", 80); if (cancelled(q) || q.empty()) return pickClose(); } pkSearch(q);
 }
 static void pickDone(const string& msg) { pickClose(); toast(eng->cfg.thumb == "save" ? "Capa guardada. Para ver, mude Miniaturas nos ajustes." : msg); }
-static void pickUse(int k) {
-    size_t n = pk.page * perPage() + k; if (n >= pk.urls.size()) return; string id = pk.id, u = pk.urls[n]; auto g = pk.games[pk.game]; bool tall = pk.tall;
+static void pickUse() {
+    std::lock_guard<std::recursive_mutex> l(pkm); string id = pk.id;
+    if (pk.tab == 2) return run("Guardando a capa", [=] { eng->dropCover(id); }, [] { pickClose(); toast("Usando a imagem do save"); });
+    auto& ls = pkList(); if (pk.sel >= (int)ls.size()) return; string u = ls[pk.sel]; auto g = pk.games[pk.game]; bool tall = pkTall();
     run("Guardando a capa", [=] { eng->pickCover(id, g.first, g.second, tall, u); }, [] { pickDone("Capa trocada"); });
 }
+static void fitImage(SDL_Texture* t, float x, float y, float w, float h, float r, bool fill) { // preenche o espaço ou cabe inteira
+    int iw = 1, ih = 1; SDL_QueryTexture(t, nullptr, nullptr, &iw, &ih); float a = (float)iw / ih, k = a / (w / h);
+    if (fill) { uvS = k > 1 ? P{1 / k, 1} : P{1, k}; shape(rr(x, y, w, h, r), hex(0xffffff), hex(0xffffff), .8f, t); uvS = {1, 1}; return; }
+    float fw = k > 1 ? w : h * a, fh = k > 1 ? w / a : h; shape(rr(x + (w - fw) / 2, y + (h - fh) / 2, fw, fh, r), hex(0xffffff), hex(0xffffff), .8f, t);
+}
+static void dots(float x, float y, float r) { for (int k = 0; k < 3; k++) { float b = sinf(now * 5 - k * .8f); disc(x + k * r * 2.8f, y + b * r * 1.3f, r + b * .6f, T->neu, T->neu2); } }
 static void drawPicker() {
-    SDL_SetRenderDrawColor(R, T->deep.r, T->deep.g, T->deep.b, 170); SDL_RenderFillRect(R, nullptr); box(36, 22, 1208, 626, 38, mix(T->mid, T->sheet, .55f), T->sheet); string g = pk.games.empty() ? "" : pk.games[pk.game].second;
-    text("Escolher capa", 72, 40, 28, T->ink, Display); text(raw(g), 1208, 42, 20, T->ink, Bold, 1, 620); int pgs = std::max<int>(1, (pk.urls.size() + perPage() - 1) / perPage()); string s = pk.games.size() > 1 ? tr("Jogo " + to_string(pk.game + 1) + " de " + to_string(pk.games.size())) : ""; if (pgs > 1) s += (s.empty() ? "" : ", ") + tr("página " + to_string(pk.page + 1) + " de " + to_string(pgs)); text(raw(s), 1208, 70, 16, T->soft, Text, 1);
-    text(pk.tall ? "Em pé" : "Deitada", 72, 76, 17, T->soft); int n = onPage(), c = perRow(); float h = pk.tall ? 246 : 152, w = pk.tall ? 164 : h * 460 / 215, gx = (1136 - c * w) / (c - 1), gy = pk.tall ? 18 : 22, y0 = 112; if (!pk.tall) { w = 268; h = w * 215 / 460; gx = (1136 - c * w) / (c - 1); gy = 40; y0 = 126; }
-    if (!n && !job) text("Sem capas neste formato.", 640, 330, 22, T->soft, Text, .5f);
-    for (int k = 0; k < n; k++) { float x = 72 + (k % c) * (w + gx), y = y0 + (k / c) * (h + gy); if (k == pk.sel) box(x - 7, y - 7, w + 14, h + 14, 21, T->neu, T->neu2); auto o = rr(x, y, w, h, 15); auto f = pk.file.find(pk.urls[pk.page * perPage() + k]); auto t = f == pk.file.end() ? nullptr : image(f->second);
-        if (t) { int iw = 1, ih = 1; SDL_QueryTexture(t, nullptr, nullptr, &iw, &ih); float q = (float)iw / ih / (w / h); uvS = q > 1 ? P{1 / q, 1} : P{1, q}; shape(o, hex(0xffffff), hex(0xffffff), .8f, t); uvS = {1, 1}; } else shape(o, T->calm2, T->g2); hit(x, y, w, h, [k] { if (pk.sel == k) pickUse(k); else pk.sel = k; }); }
+    std::lock_guard<std::recursive_mutex> lk(pkm); SDL_SetRenderDrawColor(R, T->deep.r, T->deep.g, T->deep.b, 170); SDL_RenderFillRect(R, nullptr); box(36, 22, 1208, 626, 38, mix(T->mid, T->sheet, .55f), T->sheet);
+    text("Escolher capa", 72, 38, 28, T->ink, Display); text(raw(pk.title), 1208, 46, 18, T->soft, Text, 1, 640);
+    float x = 72; const char* TABS[] = {"Capa em pé", "Capa deitada", "Imagem do save"}; // abas de formato: L e R
+    badge("L", x, 90, [] { pkSwitch((pk.tab + 2) % 3, pk.game); }); x += 52;
+    for (int k = 0; k < 3; k++) { float w = width(TABS[k], 18, Bold) + 40; bool on = k == pk.tab; box(x, 84, w, 42, 21, on ? T->neu : T->veil, on ? T->neu2 : T->veil); text(TABS[k], x + w / 2, 93, 18, on ? T->onnew : T->ink, Bold, .5f); hit(x, 84, w, 42, [k] { pkSwitch(k, pk.game); }); x += w + 10; }
+    badge("R", x + 2, 90, [] { pkSwitch((pk.tab + 1) % 3, pk.game); });
+    if (pk.tab < 2) { string g = pk.searching ? tr("Procurando o jogo") : pk.game >= 0 ? pk.games[pk.game].second : ""; if (!g.empty()) { float tw = std::min(width(raw(g), 18, Bold), 380.f), w = tw + 74, gx = 1208 - w; box(gx, 84, w, 42, 21, T->veil2); disc(gx + 22, 105, 13, T->ink, T->ink); text("Y", gx + 22, 95, 15, T->deep, Bold, .5f); text(raw(g), gx + 44, 93, 18, T->ink, Bold, 0, 380); hit(gx, 84, w, 42, [] { keys |= Y; }); } }
+    const float gx0 = 72, gw = 648, top = 146, bottom = 632; auto& ls = pkList(); string pick; // grade à esquerda, prévia grande à direita
+    if (pk.tab == 2) { auto t = pk.saveIcon.empty() ? nullptr : image(pk.saveIcon); para(t ? "A imagem que o próprio jogo grava no save. Use para voltar ao visual original." : "Este jogo não grava imagem no save. Escolhendo esta opção, a miniatura mostra a inicial do nome.", gx0, top + 8, gw - 20, 19, T->soft); if (t) fitImage(t, 752, top, 456, 400, 22, false); }
+    else {
+        int c = pkCols(); bool tl = pkTall(); float w = tl ? 147 : 314, h = tl ? 220 : 147, gap = tl ? 20 : 20, gy = 18, rowH = h + gy; int vis = std::max(1, (int)((bottom - top + gy) / rowH)); int row = pk.sel / c; float sc = pk.sy.to(std::max(0, row - vis + 1) * rowH);
+        bool waiting = pk.searching || pk.listing.count(pkKey()); int n = ls.size(); if (waiting && !n) n = tl ? 8 : 6;
+        SDL_Rect clip{(int)(gx0 * K - 12 * K), (int)((top - 8) * K), (int)((gw + 24) * K), (int)((bottom - top + 16) * K)}; SDL_RenderSetClipRect(R, &clip);
+        for (int k = 0; k < n; k++) { float cx = gx0 + (k % c) * (w + gap), cy = top + (k / c) * rowH - sc; if (cy > bottom || cy + h < top - 10) continue; bool on = k == pk.sel && !ls.empty(); if (on) box(cx - 6, cy - 6, w + 12, h + 12, 20, T->neu, T->neu2);
+            auto f = k < (int)ls.size() ? pk.file.find(ls[k]) : pk.file.end(); auto t = f == pk.file.end() ? nullptr : image(f->second);
+            if (t) fitImage(t, cx, cy, w, h, 14, true); else { float a = .35f + .2f * sinf(now * 3 + k * .7f); box(cx, cy, w, h, 14, fade(T->calm2, a), fade(T->g2, a)); if (k < (int)ls.size() && pk.failed.count(ls[k])) text("Não veio", cx + w / 2, cy + h / 2 - 10, 16, T->soft, Text, .5f); }
+            if (k < (int)ls.size()) hit(cx, std::max(cy, top), w, std::min(h, bottom - cy), [k] { std::lock_guard<std::recursive_mutex> l(pkm); if (pk.sel == k) { keys |= A; } else pk.sel = k; }); }
+        SDL_RenderSetClipRect(R, nullptr); if (sc > 1) shape({{gx0 - 12, top - 8}, {gx0 + gw + 12, top - 8}, {gx0 + gw + 12, top + 22}, {gx0 - 12, top + 22}}, T->sheet, fade(T->sheet, 0)); // borda esmaecida: há mais acima
+        if ((int)((ls.size() + c - 1) / c) > vis + std::max(0, row - vis + 1)) { vector<SDL_Vertex> v{vx({gx0 - 12, bottom - 26}, fade(T->sheet, 0)), vx({gx0 + gw + 12, bottom - 26}, fade(T->sheet, 0)), vx({gx0 + gw + 12, bottom + 8}, T->sheet), vx({gx0 - 12, bottom + 8}, T->sheet)}; tris(v, {0, 1, 2, 0, 2, 3}); }
+        if (!waiting && ls.empty()) para(!pk.err.empty() ? pk.err : pk.game < 0 ? "Procure o jogo com Y." : "Sem capas neste formato. Troque o formato com L e R, ou o jogo com Y.", gx0, top + 8, gw - 20, 19, T->soft);
+        if (pk.sel < (int)ls.size()) { pick = ls[pk.sel]; auto f = pk.file.find(pick); auto t = f == pk.file.end() ? nullptr : image(f->second, true); float pw2 = tl ? 248 : 456, ph = tl ? 372 : 214, px = 980 - pw2 / 2;
+            if (t) { shadow(px, top + 4, pw2, ph + 10, 22, 26, hex(0x000a14, .35f)); fitImage(t, px, top, pw2, ph, 22, true); } else { box(px, top, pw2, ph, 22, fade(T->calm2, .4f), fade(T->g2, .4f)); dots(960, top + ph / 2, 6); }
+            text(raw(tr("Opção " + to_string(pk.sel + 1) + " de " + to_string(ls.size()))), 980, top + ph + 12, 17, T->soft, Text, .5f); }
+        else if (waiting) { dots(960, 360, 7); text(pk.searching ? "Procurando o jogo" : "Buscando capas", 980, 392, 18, T->soft, Text, .5f); }
+    }
+    if (pk.tab == 2 || !pick.empty()) { string b = pk.tab == 2 ? "Usar a imagem do save" : "Usar esta capa"; float w = width(b, 20, Bold) + 88, bx = 980 - w / 2, by = 574; box(bx, by, w, 52, 26, T->neu, T->neu2); disc(bx + 32, by + 26, 14, T->onnew, T->onnew); text("A", bx + 32, by + 16, 16, T->neu, Bold, .5f); text(b, bx + 56, by + 13, 20, T->onnew, Bold); hit(bx, by, w, 52, [] { keys |= A; }); }
 }
 static void pickInput() {
-    int n = onPage(), c = perRow(); auto flip = [](int d) { int pgs = std::max<int>(1, (pk.urls.size() + perPage() - 1) / perPage()); if (pgs < 2) return; pk.page = (pk.page + d + pgs) % pgs; pk.sel = 0; pickPage(false); };
-    if (keys & (B | PLUS)) return pickClose(); if (n) { if (keys & RIGHT && pk.sel + 1 < n) pk.sel++; if (keys & LEFT && pk.sel) pk.sel--; if (keys & DOWN && pk.sel + c < n) pk.sel += c; if (keys & UP && pk.sel >= c) pk.sel -= c; }
-    if (keys & A && n) pickUse(pk.sel); else if (keys & X) { pk.tall = !pk.tall; pk.urls.clear(); pk.page = pk.sel = 0; pickPage(true); }
-    else if (keys & Y) { string q = keyboard("Nome do jogo", pk.games.empty() ? pk.title : pk.games[pk.game].second, 80); if (!cancelled(q) && !q.empty()) pickSearch(q); }
-    else if (keys & (L | RR) && pk.games.size() > 1) { pk.game = (pk.game + (keys & RR ? 1 : pk.games.size() - 1)) % pk.games.size(); pk.urls.clear(); pk.page = pk.sel = 0; pickPage(true); }
-    else if (keys & ZR) flip(1); else if (keys & ZL) flip(-1);
-    else if (keys & MINUS) { string id = pk.id; run("Guardando a capa", [=] { eng->dropCover(id); }, [] { pickClose(); toast("Usando a imagem do save"); }); }
+    if (keys & (B | PLUS)) return pickClose(); std::unique_lock<std::recursive_mutex> lk(pkm);
+    if (keys & (L | RR)) { int t = (pk.tab + (keys & RR ? 1 : 2)) % 3; lk.unlock(); return pkSwitch(t, pk.game); }
+    if (keys & Y) { lk.unlock(); return pickGames(); }
+    int n = pk.tab == 2 ? 0 : pkList().size(), c = pkCols(), page = c * (pkTall() ? 2 : 3); if (n) { int& s = pk.sel; if (keys & RIGHT && s + 1 < n) s++; if (keys & LEFT && s) s--; if (keys & DOWN) s = std::min(n - 1, s + c); if (keys & UP && s >= c) s -= c; if (keys & ZR) s = std::min(n - 1, s + page); if (keys & ZL) s = std::max(0, s - page); }
+    if (keys & A) { lk.unlock(); pickUse(); }
 }
 
 // ---------- atualização ----------
@@ -194,7 +296,7 @@ static void saved(bool d = false) { try { eng->saveConfig(); } catch (const Erro
 static string onOff(bool b) { return b ? "Ligado" : "Desligado"; }
 
 static void connected();
-static void connected() { pages.clear(); dirty = coversTried = loaded = false; failure.clear(); model = {}; refilter(); reload(); }
+static void connected() { pages.clear(); dirty = coversTried = loaded = everOk = vaultOk = false; failure.clear(); offlineMsg.clear(); model = {}; refilter(); startBg(false, true); }
 // ---------- login do Google: mostra um código, a pessoa autoriza no celular ----------
 struct Login { std::atomic<bool> show{false}, cancel{false}; string code, url; }; static Login login;
 static void googleLogin(string id, string secret) {
@@ -239,33 +341,70 @@ static void pickFolder(const string& title, string start, function<void(string)>
 }
 static void addEmu(const string& id, const string& name, const string& kind, const string& path) { for (auto& e : eng->cfg.emus) if (e.id == id) { e.path = path; e.enabled = true; return; } eng->cfg.emus.push_back({id, name, kind, path, true}); }
 static string shortPath(const string& p) { return p.compare(0, core::sdRoot.size(), core::sdRoot) ? p : p.substr(core::sdRoot.size()); }
+static string userName(const string& id) { for (auto& u : core::nativeUsers()) if (u.id == id) return u.name; return "Usuário"; }
+static void chooseUser(const string& id, const string& name) { // jogos do Switch: em vez de pasta, o usuário do console
+    auto us = core::nativeUsers(); auto done = [=](core::NativeUser u) { engEdit([=] { addEmu(id, name, "switch", u.id); saved(true); }); toast("Jogos do Switch de " + u.name + " ativados"); };
+    if (us.empty()) return ask("Não consegui ler os usuários do Switch", "Abra o SaveTide segurando R ao iniciar um jogo e tente de novo.", {{"Entendi", [] {}}});
+    if (us.size() == 1) return done(us[0]); vector<Opt> o; for (auto& u : us) o.push_back({raw(u.name), [=] { done(u); }}); o.push_back({"Cancelar", [] {}});
+    ask("De qual usuário são os saves?", "O SaveTide guarda os saves de um usuário deste Switch. Em outro Switch, escolha o usuário que vai continuar os jogos.", o);
+}
 static void chooseFor(const string& id, const string& name, const string& kind) {
-    core::Preset pr{id, name, kind, {}}; for (auto& p : core::presets()) if (p.id == id) pr = p; auto f = core::findFolders(pr); auto done = [=](string p) { addEmu(id, name, pr.kind, p); saved(true); toast(name + " configurado"); };
+    if (kind == "switch") return chooseUser(id, name);
+    core::Preset pr{id, name, kind, {}}; for (auto& p : core::presets()) if (p.id == id) pr = p; auto f = core::findFolders(pr); auto done = [=](string p) { engEdit([=] { addEmu(id, name, pr.kind, p); saved(true); }); toast(name + " configurado"); };
     if (f.empty()) return pickFolder("Pasta de saves do " + name, core::sdRoot, done);
     vector<Opt> o; for (auto& p : f) o.push_back({shortPath(p), [=] { done(p); }}); o.push_back({"Escolher outra pasta", [=] { pickFolder("Pasta de saves do " + name, core::sdRoot, done); }}); o.push_back({"Cancelar", [] {}}); ask("Onde o " + name + " guarda os saves?", "Encontrei no cartão:", o);
 }
-static Page emusPage() {
-    Page p{"Emuladores", "Diga onde cada emulador guarda os saves neste cartão.", {}, "", {}}; std::set<string> have;
-    for (size_t i = 0; i < eng->cfg.emus.size(); i++) { auto& e = eng->cfg.emus[i]; have.insert(e.id); p.rows.push_back({e.name, e.enabled ? shortPath(e.path) : "Pausado", [i] { open([i] { if (i >= eng->cfg.emus.size()) return Page{}; auto e = eng->cfg.emus[i]; return Page{e.name, shortPath(e.path), {{"Mudar a pasta", "", [e] { chooseFor(e.id, e.name, e.kind); }}, {e.enabled ? "Pausar" : "Ativar", "", [i] { eng->cfg.emus[i].enabled ^= true; saved(true); }}, {"Remover da lista", "Os saves ficam no cartão", [i] { eng->cfg.emus.erase(eng->cfg.emus.begin() + i); pages.pop_back(); saved(true); }}}, "", {}}; }); }}); }
-    std::set<string> off; for (auto& i : model.items) if (!have.count(i.emu) && off.insert(i.emu).second) p.rows.push_back({emuName(i.emu), "Já tem saves no cofre. Escolher pasta", [e = i.emu] { auto k = model.emuKinds.find(e); chooseFor(e, emuName(e), k == model.emuKinds.end() ? "files" : k->second); }});
-    for (auto& pr : core::presets()) if (!have.count(pr.id) && !off.count(pr.id)) p.rows.push_back({pr.name, "Adicionar", [pr] { chooseFor(pr.id, pr.name, pr.kind); }});
-    p.rows.push_back({"Outro emulador", "Adicionar", [] { string n = keyboard("Nome do emulador (igual em todos os dispositivos)", "", 30); string id = core::slug(n); if (cancelled(n) || id.empty()) return; auto go = [=](string k) { chooseFor(id, n, k); }; ask("Como o " + n + " organiza os saves?", "Olhe a pasta de saves dele para decidir.", {{"Cada arquivo é um jogo", [=] { go("files"); }}, {"Cada subpasta é um jogo", [=] { go("folders"); }}, {"A pasta inteira é um save só", [=] { go("single"); }}, {"Cancelar", [] {}}}); }});
-    return p;
+static vector<Row> emuRows() {
+    vector<Row> rows; std::set<string> have;
+    for (size_t i = 0; i < eng->cfg.emus.size(); i++) { auto& e = eng->cfg.emus[i]; have.insert(e.id); bool nat = e.kind == "switch"; rows.push_back({e.name, !e.enabled ? "Pausado" : nat ? raw(userName(e.path)) : shortPath(e.path), [i] { open([i] { if (i >= eng->cfg.emus.size()) return Page{}; auto e = eng->cfg.emus[i]; bool nat = e.kind == "switch"; return Page{e.name, nat ? "Saves dos jogos de " + userName(e.path) + " neste Switch." : shortPath(e.path), {{nat ? "Trocar o usuário" : "Mudar a pasta", "", [e] { chooseFor(e.id, e.name, e.kind); }}, {e.enabled ? "Pausar" : "Ativar", "", [i] { engEdit([i] { if (i < eng->cfg.emus.size()) eng->cfg.emus[i].enabled ^= true; saved(true); }); }}, {"Remover da lista", nat ? "Os saves ficam no console" : "Os saves ficam no cartão", [i] { pages.pop_back(); engEdit([i] { if (i < eng->cfg.emus.size()) eng->cfg.emus.erase(eng->cfg.emus.begin() + i); saved(true); }); }}}, "", {}}; }); }}); }
+    std::set<string> off; for (auto& i : model.items) if (!have.count(i.emu) && off.insert(i.emu).second) rows.push_back({emuName(i.emu), i.emu == "switch" ? "Já tem saves no cofre. Ativar" : "Já tem saves no cofre. Escolher pasta", [e = i.emu] { auto k = model.emuKinds.find(e); chooseFor(e, emuName(e), k == model.emuKinds.end() ? "files" : k->second); }});
+    for (auto& pr : core::presets()) if (!have.count(pr.id) && !off.count(pr.id)) rows.push_back({pr.name, pr.kind == "switch" ? "Como um cloud save" : "Adicionar", [pr] { chooseFor(pr.id, pr.name, pr.kind); }});
+    rows.push_back({"Outro emulador", "Adicionar", [] { string n = keyboard("Nome do emulador (igual em todos os dispositivos)", "", 30); string id = core::slug(n); if (cancelled(n) || id.empty()) return; auto go = [=](string k) { chooseFor(id, n, k); }; ask("Como o " + n + " organiza os saves?", "Olhe a pasta de saves dele para decidir.", {{"Cada arquivo é um jogo", [=] { go("files"); }}, {"Cada subpasta é um jogo", [=] { go("folders"); }}, {"A pasta inteira é um save só", [=] { go("single"); }}, {"Cancelar", [] {}}}); }});
+    return rows;
 }
+static const char* EMUTEXT = "Diga onde cada emulador guarda os saves neste cartão. Jogos do Switch guarda os saves dos jogos do próprio console.";
+static Page emusPage() { return {"Emuladores", EMUTEXT, emuRows(), "", {}}; }
 static void pageEmulators() { open(emusPage); }
-static Page settingsPage() {
-    auto& c = eng->cfg; Page p{"Ajustes", "", {}, "", {}};
-    p.rows = {{"Conexão", !c.connected() ? "Não conectado" : c.mode == "gdrive" ? "Google Drive" : c.mode == "pc" ? "Meu PC, pelo Wi-Fi" : "Nuvem WebDAV", pageConnect}, {"Emuladores", to_string(c.emus.size()), pageEmulators},
-        {"Nome deste dispositivo", c.deviceName, [] { string n = keyboard("Nome deste dispositivo", eng->cfg.deviceName, 30); if (!cancelled(n) && !n.empty()) { eng->cfg.deviceName = n; saved(true); } }},
-        {"Versões guardadas por jogo", c.keep ? to_string(c.keep) : "Todas", [] { static const int v[] = {5, 10, 20, 50, 0}; int i = 0; while (i < 4 && v[i] != eng->cfg.keep) i++; eng->cfg.keep = v[(i + 1) % 5]; saved(); }},
-        {"Idioma", lang::english ? "\x02" "English" : "\x02" "Português", [] { nextLang(); rebuild(); }, true}, {"Tema", T->name, [] { T = T == &THEMES[3] ? THEMES : T + 1; eng->cfg.theme = T->id; saved(); }}, {"Miniaturas", c.thumb == "v" ? "Capa em pé" : c.thumb == "h" ? "Capa deitada" : "Imagem do save", [] { auto& t = eng->cfg.thumb; t = t == "v" ? "h" : t == "h" ? "save" : "v"; coversTried = false; saved(true); }}, {"Música", c.music ? "Ligada" : "Desligada", [] { eng->cfg.music ^= true; songLevel(); saved(); }}, {"Volume da música", to_string(c.volume) + "%", [] { int v = eng->cfg.volume / 10 * 10 + 10; eng->cfg.volume = v > 100 ? 10 : v; eng->cfg.music = true; songLevel(); saved(); }}, {"Movimento", onOff(c.motion), [] { eng->cfg.motion ^= true; saved(); }},
-        {"Perguntar antes de trocar um save", onOff(c.confirm), [] { eng->cfg.confirm ^= true; saved(); }}, {"Sincronizar tudo ao abrir", onOff(c.syncOnOpen), [] { eng->cfg.syncOnOpen ^= true; saved(); }},
-        {"Dispositivos neste cofre", to_string(model.devices.size()), [] { open([] { Page p{"Dispositivos neste cofre", "", {}, "", {}}; for (auto& d : model.devices) p.rows.push_back({d.name + (d.me ? " (este)" : ""), "Visto " + ago(d.updated) + ", " + to_string(d.sent) + (d.sent == 1 ? " envio" : " envios"), [] {}}); return p; }); }},
-        {"Buscar atualização", "Versão " VERSION, lookUpdate}, {"Avisar quando houver versão nova", onOff(c.updates), [] { eng->cfg.updates ^= true; saved(); }},
-        {"Ajuda", "", [] { ask("SaveTide " VERSION ", por Vencedo", "Terminou de jogar? Feche o emulador, abra o SaveTide e aperte X para sincronizar tudo.\nLaranja é o save mais recente; a corrente mostra para onde ele vai. Com Y você vê todas as versões e pode voltar no tempo.", {{"Fechar", [] {}}}); }}};
+// SteamGridDB: a chave pode ser digitada aqui; vai pelo cofre para os outros dispositivos.
+static void connectCovers() {
+    ask("Chave do SteamGridDB", "No site steamgriddb.com, entre com a conta Steam e abra Preferências, API. Gere a chave e digite aqui (são 32 letras e números).", {{"Digitar a chave", [] {
+        string k = keyboard("Chave da API do SteamGridDB", "", 64); if (cancelled(k)) return; string c; for (char x : k) if (isalnum((unsigned char)x) || x == '-' || x == '_') c += x; if (c.size() < 8) return toast("Chave curta demais; confira e digite de novo", true);
+        run("Conferindo a chave", [c] { eng->setCoverKey(c); }, [] { toast("SteamGridDB conectado"); coversTried = false; rebuild(); }); }}, {"Cancelar", [] {}}});
+}
+static void findCovers() { stopJob = false; auto n = std::make_shared<int>(0); run("Buscando capas", [n] { *n = eng->fetchCovers([] { return stopJob.load(); }); }, [n] { toast(*n ? (*n == 1 ? "1 capa nova" : to_string(*n) + " capas novas") : "Nenhuma capa nova. Use ZL num jogo para escolher à mão."); }); canStop = true; }
+static Page devicesPage() { // cada dispositivo; o código curto separa os de mesmo nome
+    Page p{"Dispositivos neste cofre", "Escolha um dispositivo para tirá-lo do cofre. Os saves e versões que ele enviou continuam guardados.", {}, "", {}}; std::map<string, int> n; for (auto& d : model.devices) n[d.name]++;
+    for (auto& d : model.devices) { string tag = n[d.name] > 1 ? "  (" + d.id.substr(0, 4) + ")" : ""; p.rows.push_back({raw(d.name + tag) , raw(tr("Visto " + ago(d.updated) + ", " + to_string(d.sent) + (d.sent == 1 ? " envio" : " envios")) + (d.me ? tr(", este Switch") : "")), [d, tag] {
+        if (d.me) return toast("Este é o próprio Switch");
+        ask("Remover " + d.name + tag + " do cofre?", "Os saves e as versões que ele enviou continuam no cofre. Se o SaveTide for aberto nele de novo, ele volta para a lista. Perdeu o aparelho? Tire também o acesso dele à sua conta Google.", {{"Remover", [d] { run("Removendo", [d] { eng->removeDevice(d.id); }, [d] { toast(d.name + " removido"); rebuild(); }); }}, {"Cancelar", [] {}}}); modals.back().sel = 1; }}); }
     return p;
 }
-static void openSettings() { open(settingsPage); }
+// Ajustes em abas, na mesma ordem do PC. L e R (ou ← →) trocam a aba.
+static int setTab = 0; static const vector<string> SETTABS = {"Cofre", "Dispositivos", "Emuladores", "Capas", "Aparência e som", "Comportamento", "Sobre"};
+static Page settingsPage() {
+    auto& c = eng->cfg; Page p{"Ajustes", "", {}, "", {}}; p.tabs = SETTABS; p.tab = setTab; p.setTab = [](int t) { setTab = t; }; auto& r = p.rows;
+    switch (setTab) {
+    case 0: p.text = !c.connected() ? "O Switch precisa saber onde fica o cofre com os seus saves." : c.mode == "gdrive" ? "Seus saves ficam na pasta SaveTide do seu Google Drive." : "O cofre fica em " + c.url + ".";
+        r.push_back({"Conexão", !c.connected() ? "Não conectado" : c.mode == "gdrive" ? "Google Drive" : c.mode == "pc" ? "Meu PC, pelo Wi-Fi" : "Nuvem WebDAV", pageConnect}); if (c.connected()) r.push_back({"Atualizar do cofre", bg ? "Conferindo agora" : "", [] { reload(); toast("Conferindo o cofre"); }}); break;
+    case 1: r.push_back({"Nome deste dispositivo", c.deviceName, [] { string n = keyboard("Nome deste dispositivo", eng->cfg.deviceName, 30); if (!cancelled(n) && !n.empty()) engEdit([n] { eng->cfg.deviceName = n; saved(true); }); }});
+        r.push_back({"Dispositivos neste cofre", to_string(model.devices.size()), [] { open(devicesPage); }}); break;
+    case 2: p.text = EMUTEXT; r = emuRows(); break;
+    case 3: r.push_back({"Miniaturas", c.thumb == "v" ? "Capa em pé" : c.thumb == "h" ? "Capa deitada" : "Imagem do save", [] { engEdit([] { auto& t = eng->cfg.thumb; t = t == "v" ? "h" : t == "h" ? "save" : "v"; coversTried = false; saved(true); }); }});
+        r.push_back({"SteamGridDB", model.covers ? "Conectado" : "Não conectado", connectCovers}); if (model.covers) r.push_back({"Procurar as capas que faltam", "", findCovers});
+        p.text = "Para trocar a capa de um jogo, aperte ZL na tela principal ou toque na capa."; break;
+    case 4: r.push_back({"Idioma", lang::english ? "\x02" "English" : "\x02" "Português", [] { nextLang(); rebuild(); }, true}); r.push_back({"Tema", T->name, [] { T = T == &THEMES[3] ? THEMES : T + 1; eng->cfg.theme = T->id; saved(); }});
+        r.push_back({"Letras maiores", onOff(c.bigText), [] { eng->cfg.bigText ^= true; big = eng->cfg.bigText ? 1.12f : 1; saved(); }}); r.push_back({"Movimento", onOff(c.motion), [] { eng->cfg.motion ^= true; saved(); }});
+        r.push_back({"Música de fundo", c.music ? raw(to_string(c.volume) + "%") : "Desligada", [] { auto& g = eng->cfg; if (!g.music) { g.music = true; g.volume = 20; } else if (g.volume >= 100) g.music = false; else g.volume = std::min(100, g.volume / 20 * 20 + 20); songLevel(); saved(); }}); break;
+    case 5: r.push_back({"Versões guardadas por jogo", c.keep ? to_string(c.keep) : "Todas", [] { engEdit([] { static const int v[] = {5, 10, 20, 50, 0}; int i = 0; while (i < 4 && v[i] != eng->cfg.keep) i++; eng->cfg.keep = v[(i + 1) % 5]; saved(); }); }});
+        r.push_back({"Ordem da lista", c.abc ? "A a Z" : "Mais recentes", [] { eng->cfg.abc ^= true; saved(); refilter(); }});
+        r.push_back({"Perguntar antes de trocar um save", onOff(c.confirm), [] { eng->cfg.confirm ^= true; saved(); }}); r.push_back({"Sincronizar tudo ao abrir", onOff(c.syncOnOpen), [] { eng->cfg.syncOnOpen ^= true; saved(); }}); break;
+    default: p.text = "SaveTide " VERSION ", por Vencedo. Leva saves de emulador e dos jogos do Switch entre PC e Switch, com histórico.";
+        r.push_back({"Buscar atualização", "Versão " VERSION, lookUpdate}); r.push_back({"Avisar quando houver versão nova", onOff(c.updates), [] { eng->cfg.updates ^= true; saved(); }});
+        r.push_back({"Ajuda", "", [] { ask("Como usar", "Terminou de jogar? Feche o emulador, abra o SaveTide e aperte X para sincronizar tudo.\nLaranja é o save mais recente; a corrente mostra para onde ele vai. Y mostra as versões, ZR abre a lista de jogos e ZL troca a capa.", {{"Fechar", [] {}}}); }});
+    }
+    return p;
+}
+static void openSettings() { setTab = eng->cfg.connected() ? std::min(setTab, 6) : 0; open(settingsPage); }
 
 // ---------- desenho ----------
 static void background() {
@@ -274,8 +413,8 @@ static void background() {
 }
 // Miniatura com altura h; devolve a largura usada. Capa em pé ou deitada conforme o ajuste.
 // Imagem de formato parecido preenche o espaço; muito diferente, aparece inteira sobre o fundo.
-static float cover(const Item& i, float x, float y, float h, float r) {
-    float w = model.tall ? h * 2 / 3 : h * 1.8f; auto c = rr(x, y, w, h, r); auto t = i.icon.empty() ? nullptr : image(i.icon);
+static float cover(const Item& i, float x, float y, float h, float r, bool anim = false) {
+    float w = model.tall ? h * 2 / 3 : h * 1.8f; auto c = rr(x, y, w, h, r); auto t = i.icon.empty() ? nullptr : image(i.icon, anim); // capa grande anima; a da lista fica parada
     if (t) { int iw = 1, ih = 1; SDL_QueryTexture(t, nullptr, nullptr, &iw, &ih); float a = (float)iw / ih, b = w / h, k = a / b; if (k < 1.7f && k > .58f) { uvS = k > 1 ? P{1 / k, 1} : P{1, k}; shape(c, hex(0xffffff), hex(0xffffff), .8f, t); uvS = {1, 1}; return w; }
         shape(c, T->calm2, T->g2); float fw = k > 1 ? w : h * a, fh = k > 1 ? w / a : h; shape(rr(x + (w - fw) / 2, y + (h - fh) / 2, fw, fh, 2), hex(0xffffff), hex(0xffffff), .8f, t); return w; }
     shape(c, T->calm2, T->g2); string s = i.title; size_t n = 1; while (n < s.size() && (s[n] & 0xC0) == 0x80) n++; int fs = std::min(w, h) * .5f; text(raw(s.substr(0, n)), x + w / 2, y + h / 2 - fs * .62f, fs, hex(0xffffff), Display, .5f); return w;
@@ -293,25 +432,27 @@ static void drawTide(const Item& i) {
     auto pool = [&](float x, float ph, Col c1, Col c2, bool full, string name, string big, string s1, string s2) {
         if (full) { vector<P> o; for (int k = 0; k < 96; k++) { float q = k / 96.f * 2 * PI, r = RAD * (1 + .028f * sinf(3 * q + t * .9f + ph) + .02f * sinf(5 * q - t * .7f + ph)); o.push_back({x + cosf(q) * r, y + sinf(q) * r}); } shape(o, c1, c2); } else for (int k = 0; k < 44; k++) { float q = k / 44.f * 2 * PI + t * .05f; disc(x + cosf(q) * RAD, y + sinf(q) * RAD, 2, T->soft, T->soft); }
         Col c = full ? DARK : T->ink; text(name == "Cofre" ? name : raw(name), x, y - 52, 17, c, Bold, .5f, 170); text(big, x, y - 30, width(big, 27, Display) > 200 ? 23 : 27, c, Display, .5f); text(s1, x, y + 8, 15, c, Text, .5f, 205); text(s2, x, y + 28, 15, c, Text, .5f, 190); };
-    pool(xl, 0, l1, l2, hl, eng->cfg.deviceName, hl ? ago(i.localAt) : "Vazio", hl ? when(i.localAt) : i.here ? "sem save deste jogo" : "emulador sem pasta", hl ? size(i.localSize) : "");
+    pool(xl, 0, l1, l2, hl, eng->cfg.deviceName, hl ? ago(i.localAt) : "Vazio", hl ? when(i.localAt) : i.here ? "sem save deste jogo" : i.emu == "switch" ? "desativado" : "emulador sem pasta", hl ? size(i.localSize) : "");
     pool(xr, 2, r1, r2, hr, "Cofre", hr ? ago(i.revs[0].savedAt) : "Vazio", hr ? when(i.revs[0].savedAt) : "nada enviado ainda", hr ? size(i.revs[0].size) : "");
 }
 static void drawStage(const Item& i) {
-    { bool tl = model.tall; float x = 470 + cover(i, 450, tl ? 72 : 88, tl ? 108 : 69, tl ? 13 : 17); hit(450, 72, x - 470, 108, [i] { openPicker(i); }); text(raw(i.title), x, 88, 32, T->ink, Display, 0, 1234 - x); text(raw(emuName(i.emu) + ", " + i.key), x, 130, 17, T->soft, Text, 0, 1234 - x); } drawTide(i);
+    { bool tl = model.tall; float x = 470 + cover(i, 450, tl ? 72 : 88, tl ? 108 : 69, tl ? 13 : 17, true); hit(450, 72, x - 470, 108, [i] { openPicker(i); }); text(raw(i.title), x, 88, 32, T->ink, Display, 0, 1234 - x); text(raw(emuName(i.emu) + ", " + i.key), x, 130, 17, T->soft, Text, 0, 1234 - x); } drawTide(i);
     string d = i.revs.empty() ? "" : i.revs[0].device, t, s, b; switch (i.state) {
     case core::Synced: t = "Tudo em dia"; s = "Este Switch e o cofre têm exatamente o mesmo save."; b = "Ver versões"; break;
     case core::LocalNewer: t = "O save deste Switch é o mais recente"; s = "Envie para o cofre e continue em outro dispositivo."; b = "Enviar para o cofre"; break;
     case core::CloudNewer: t = "O cofre tem um save mais recente"; s = "Enviado por " + d + ". Baixe para continuar de onde parou."; b = "Baixar do cofre"; break;
     case core::LocalOnly: t = "Este save só existe aqui"; s = "Envie para ter uma cópia segura."; b = "Enviar para o cofre"; break;
-    case core::CloudOnly: t = "Este jogo ainda não está neste Switch"; s = i.here ? "Baixe para jogar aqui." : "Primeiro escolha a pasta de saves do " + emuName(i.emu) + "."; b = i.here ? "Baixar do cofre" : "Escolher pasta"; break;
+    case core::CloudOnly: t = "Este jogo ainda não está neste Switch"; if (i.emu == "switch") { s = i.here ? "Abra o jogo uma vez neste Switch para ele criar o save. Depois baixe daqui." : "Ative os jogos do Switch em Ajustes, Emuladores."; b = i.here ? "Baixar do cofre" : "Ativar"; break; } s = i.here ? "Baixe para jogar aqui." : "Primeiro escolha a pasta de saves do " + emuName(i.emu) + "."; b = i.here ? "Baixar do cofre" : "Escolher pasta"; break;
     default: t = "Os dois lados mudaram"; s = "Você jogou aqui e em " + d + " sem sincronizar."; b = "Escolher qual continua"; }
+    string why = lockReason(i); if (!why.empty() && i.here) { t = offlineMsg.empty() || vaultOk ? "Conferindo este jogo" : "Sem conexão com o cofre"; s = why + (offlineMsg.empty() || vaultOk ? ". O resto do app segue livre." : "."); }
     text(t, 847, 438, 27, T->ink, Display, .5f, 780); text(s, 847, 476, 19, T->soft, Text, .5f, 780); text(i.revs.empty() ? "Nenhuma transferência ainda" : "Última transferência: " + when(i.revs[0].createdAt) + ", por " + d, 847, 503, 17, T->soft, Text, .5f, 780);
+    if (!why.empty() && i.here) { string w0 = offlineMsg.empty() || vaultOk ? "Um instante" : "Aguardando conexão"; float w = width(w0, 21, Bold) + 110, x = 847 - w / 2; box(x, 552, w, 54, 27, T->veil); dots(x + 30, 579, 5); text(w0, x + 84, 565, 21, T->soft, Bold); return; }
     float w = width(b, 21, Bold) + 92, x = 847 - w / 2, pulse = eng->cfg.motion && i.state != core::Synced ? 1.5f * sinf(now * 2.4f) : 0; if (i.state == core::Synced) box(x, 552, w, 54, 27, T->veil2); else { shadow(x, 556, w, 62, 27, 22, hex(0x000a14, .3f)); box(x - pulse, 552 - pulse / 2, w + 2 * pulse, 54 + pulse, 28, T->neu, T->neu2); }
     Col c = i.state == core::Synced ? T->ink : T->onnew; disc(x + 34, 579, 15, c, c); text("A", x + 34, 568, 17, i.state == core::Synced ? T->deep : T->neu, Bold, .5f); text(b, x + 60, 565, 21, c, Bold); hit(x, 552, w, 54, [i] { primary(i); });
 }
 static Anim ry, rsc;
 static void drawHistory(const Item& i) {
-    bool tl = model.tall; float cx = 470 + cover(i, 450, tl ? 74 : 88, tl ? 82 : 56, tl ? 11 : 14); text(raw(i.title), cx, 84, 28, T->ink, Display, 0, 1234 - cx); text(to_string(i.revs.size()) + (i.revs.size() == 1 ? " versão guardada" : " versões guardadas"), cx, 120, 17, T->soft);
+    bool tl = model.tall; float cx = 470 + cover(i, 450, tl ? 74 : 88, tl ? 82 : 56, tl ? 11 : 14, true); text(raw(i.title), cx, 84, 28, T->ink, Display, 0, 1234 - cx); text(to_string(i.revs.size()) + (i.revs.size() == 1 ? " versão guardada" : " versões guardadas"), cx, 120, 17, T->soft);
     const float top = 166, H = 70; float sc = rsc.to(std::max(0.f, (rsel - 5) * H)), hy = ry.to(rsel * H); SDL_Rect clip{(int)(440 * K), (int)((top - 6) * K), (int)(820 * K), (int)(490 * K)}; SDL_RenderSetClipRect(R, &clip); box(450, top + hy - sc, 794, H - 4, 22, T->veil2);
     size_t mx = 0, mn = 0; for (size_t k = 1; k < i.revs.size(); k++) { if (i.revs[k].savedAt > i.revs[mx].savedAt) mx = k; if (i.revs[k].savedAt <= i.revs[mn].savedAt) mn = k; } // empate: a lista já está em ordem
     for (size_t k = 0; k < i.revs.size(); k++) { auto& r = i.revs[k]; float y = top + k * H - sc; if (y < top - H || y > 660) continue; if (k + 1 < i.revs.size()) box(476.5f, y + 33, 3, H, 1.5f, T->calm2); disc(478, y + 33, 8.5f, k ? T->calm2 : T->neu, k ? T->calm2 : T->neu2);
@@ -324,20 +465,36 @@ static Anim ly, lsc;
 static void drawList() {
     const float top = 88, H = 82; const int vis = 6; float sc = lsc.to(std::max(0.f, std::min((sel - 3) * H, ((float)shown.size() - vis - .7f) * H))), hy = ly.to(sel * H); SDL_Rect clip{0, (int)((top - 6) * K), (int)(440 * K), (int)(562 * K)}; SDL_RenderSetClipRect(R, &clip);
     box(28, top + hy - sc, 392, H - 6, 25, history ? T->veil : T->veil2);
-    for (size_t k = 0; k < shown.size(); k++) { auto& i = model.items[shown[k]]; float y = top + k * H - sc; if (y < -H || y > 660) continue; bool tl = model.tall; float tx = 52 + cover(i, tl ? 42 : 38, y + (tl ? 5 : 9), tl ? 66 : 58, tl ? 10 : 15) + (tl ? 6 : 0); text(raw(i.title), tx, y + 13, 20, T->ink, Bold, 0, 408 - tx); statusDot(i.state, tx + 6, y + 52); text(SHORT[i.state], tx + 18, y + 41, 16, i.state == core::Conflict ? T->alert : T->soft, i.state == core::Conflict ? Bold : Text); hit(28, y, 392, H - 6, [k] { history = false; sel = k; selId = model.items[shown[k]].id(); }); }
+    for (size_t k = 0; k < shown.size(); k++) { auto& i = model.items[shown[k]]; float y = top + k * H - sc; if (y < -H || y > 660) continue; bool tl = model.tall; float tx = 52 + cover(i, tl ? 42 : 38, y + (tl ? 5 : 9), tl ? 66 : 58, tl ? 10 : 15) + (tl ? 6 : 0); text(raw(i.title), tx, y + 13, 20, T->ink, Bold, 0, 408 - tx); string why = lockReason(i); if (!why.empty()) { float a = .5f + .5f * sinf(now * 4 + k); disc(tx + 6, y + 52, 4.8f, fade(T->soft, a), fade(T->soft, a)); text(vaultOk || offlineMsg.empty() ? "Conferindo" : "Sem conexão", tx + 18, y + 41, 16, T->soft); } else { statusDot(i.state, tx + 6, y + 52); text(SHORT[i.state], tx + 18, y + 41, 16, i.state == core::Conflict ? T->alert : T->soft, i.state == core::Conflict ? Bold : Text); } hit(28, y, 392, H - 6, [k] { history = false; sel = k; selId = model.items[shown[k]].id(); }); }
     SDL_RenderSetClipRect(R, nullptr);
 }
 static void logo(float x, float y) { vector<P> o; for (int k = 0; k <= 24; k++) { float q = PI + PI * k / 24; o.push_back({x + 19 + cosf(q) * 19, y + 19 + sinf(q) * 19}); } shape(o, T->calm, T->calm); o.clear(); for (int k = 0; k <= 24; k++) { float q = PI * k / 24; o.push_back({x + 19 + cosf(q) * 17, y + 22 + sinf(q) * 15}); } shape(o, T->neu, T->neu2); text("SaveTide", x + 50, y - 1, 29, T->ink, Display); }
 static Item* cur() { return shown.empty() ? nullptr : &model.items[shown[sel]]; }
-static void nextFilter(int d) { vector<string> f{""}; for (auto& i : model.items) if (std::find(f.begin(), f.end(), i.emu) == f.end()) f.push_back(i.emu); int p = std::find(f.begin(), f.end(), emuFilter) - f.begin(); emuFilter = f[(p + d + f.size()) % f.size()]; history = false; refilter(); }
+static void nextFilter(int d) { vector<string> f{"", PEND}; for (auto& i : model.items) if (std::find(f.begin(), f.end(), i.emu) == f.end()) f.push_back(i.emu); int p = std::find(f.begin(), f.end(), emuFilter) - f.begin(); emuFilter = f[(p + d + f.size()) % f.size()]; history = false; refilter(); }
 static Page* topPage() { return pages.empty() ? nullptr : &pages.back().p; }
 
+// Barra de abas: L à esquerda, R à direita; a faixa rola para a aba atual ficar sempre à vista.
+static void tabBar(const vector<string>& tabs, int cur, float x0, float x1, float y, function<void(int)> go) {
+    int n = tabs.size(); badge("L", x0, y + 6, [=] { go((cur + n - 1) % n); }); badge("R", x1 - 40, y + 6, [=] { go((cur + 1) % n); });
+    float a = x0 + 52, b = x1 - 52, gap = 6; vector<float> w(n), at(n); float tot = 0; for (int k = 0; k < n; k++) { w[k] = width(tabs[k], 18, Bold) + 30; at[k] = tot; tot += w[k] + gap; } tot -= gap;
+    static Anim tsc; float want = tot <= b - a ? -(b - a - tot) / 2 : std::clamp(at[cur] + w[cur] / 2 - (b - a) / 2, 0.f, tot - (b - a)), sc = tsc.to(want);
+    SDL_Rect clip{(int)(a * K), (int)((y - 2) * K), (int)((b - a) * K), (int)(48 * K)}; SDL_RenderSetClipRect(R, &clip);
+    for (int k = 0; k < n; k++) { float tx = a + at[k] - sc; if (tx > b || tx + w[k] < a) continue; bool on = k == cur; box(tx, y, w[k], 42, 20, on ? T->neu : T->veil, on ? T->neu2 : T->veil); text(tabs[k], tx + w[k] / 2, y + 9, 18, on ? T->onnew : T->ink, Bold, .5f); hit(std::max(tx, a), y, std::min(w[k], b - tx), 42, [=] { go(k); }); }
+    SDL_RenderSetClipRect(R, nullptr); Col c = T->sheet; auto side = [&](float x, bool left) { vector<SDL_Vertex> v{vx({x, y - 2}, left ? c : fade(c, 0)), vx({x + 30, y - 2}, left ? fade(c, 0) : c), vx({x + 30, y + 44}, left ? fade(c, 0) : c), vx({x, y + 44}, left ? c : fade(c, 0))}; tris(v, {0, 1, 2, 0, 2, 3}); };
+    if (sc > 1) side(a, true); if (tot - sc > b - a + 1) side(b - 30, false); // há mais abas para o lado
+}
+static void fadeEdges(float x, float w, float top, float bottom, bool up, bool down) { // mostra que a lista continua
+    Col c = T->sheet; if (up) { vector<SDL_Vertex> v{vx({x, top}, c), vx({x + w, top}, c), vx({x + w, top + 26}, fade(c, 0)), vx({x, top + 26}, fade(c, 0))}; tris(v, {0, 1, 2, 0, 2, 3}); }
+    if (down) { vector<SDL_Vertex> v{vx({x, bottom - 34}, fade(c, 0)), vx({x + w, bottom - 34}, fade(c, 0)), vx({x + w, bottom}, c), vx({x, bottom}, c)}; tris(v, {0, 1, 2, 0, 2, 3}); }
+}
 static void drawPage() {
     auto& l = pages.back(); auto& p = l.p; SDL_SetRenderDrawColor(R, T->deep.r, T->deep.g, T->deep.b, 150); SDL_RenderFillRect(R, nullptr); shadow(180, 52, 920, 600, 40, 40, hex(0x000a14, .4f)); box(190, 46, 900, 594, 38, mix(T->mid, T->sheet, .55f), T->sheet);
-    text(p.title, 232, 70, 31, T->ink, Display, 0, 800); float y = 116; if (!p.text.empty()) y = para(p.text, 232, y, 810, 18, T->soft) + 8; const float H = 54, bottom = 622; int vis = (bottom - y) / H; float sc = l.sc.to(std::max(0, l.sel - vis + 1) * H), hy = l.y.to(l.sel * H);
-    SDL_Rect clip{(int)(200 * K), (int)((y - 2) * K), (int)(880 * K), (int)((bottom - y + 4) * K)}; SDL_RenderSetClipRect(R, &clip); if (!p.rows.empty()) box(216, y + hy - sc, 848, H - 4, 22, T->veil2);
-    for (size_t k = 0; k < p.rows.size(); k++) { float q = y + k * H - sc; if (q < y - H || q > bottom) continue; auto& r = p.rows[k]; float w = width(r.value, 17); w = std::min(w, 470.f); text(r.label, 236, q + 10, 21, T->ink, Bold, 0, 800 - w); text(r.value, 1044, q + 13, 17, T->soft, Text, 1, 470); if (r.flag) drawFlag(1044 - w - 46, q + 14, 22); hit(216, q, 848, H - 4, [k] { if (pages.back().sel == (int)k) { auto f = pages.back().p.rows[k].f; f(); } else pages.back().sel = k; }); }
-    SDL_RenderSetClipRect(R, nullptr);
+    bool tabs = !p.tabs.empty(); float rx = 216, rw = 1064 - rx, lx = rx + 20, tw = 810; // abas no alto, trocadas só com L e R
+    text(p.title, 232, 70, 31, T->ink, Display, 0, 800); float y = 116; if (tabs) { tabBar(p.tabs, p.tab, 216, 1064, 118, [](int k) { auto& q = pages.back(); if (q.p.setTab) { q.p.setTab(k); q.sel = 0; q.sc.init = false; rebuild(); } }); y = 178; }
+    if (!p.text.empty()) y = para(p.text, 232, y, tw, 18, T->soft) + 8; const float H = 54, bottom = 622; int vis = std::max(1, (int)((bottom - y) / H)); float sc = l.sc.to(std::max(0, l.sel - vis + 1) * H), hy = l.y.to(l.sel * H);
+    SDL_Rect clip{(int)((rx - 6) * K), (int)((y - 2) * K), (int)((rw + 12) * K), (int)((bottom - y + 4) * K)}; SDL_RenderSetClipRect(R, &clip); if (!p.rows.empty()) box(rx, y + hy - sc, rw, H - 4, 22, T->veil2);
+    for (size_t k = 0; k < p.rows.size(); k++) { float q = y + k * H - sc; if (q < y - H || q > bottom) continue; auto& r = p.rows[k]; float w = width(r.value, 17); w = std::min(w, 470.f); text(r.label, lx, q + 10, 21, T->ink, Bold, 0, rw - 60 - w); text(r.value, rx + rw - 20, q + 13, 17, T->soft, Text, 1, 470); if (r.flag) drawFlag(rx + rw - 20 - w - 46, q + 14, 22); hit(rx, std::max(q, y), rw, H - 4, [k] { if (pages.back().sel == (int)k) { auto f = pages.back().p.rows[k].f; f(); } else pages.back().sel = k; }); }
+    SDL_RenderSetClipRect(R, nullptr); fadeEdges(rx - 6, rw + 12, y - 2, bottom + 2, sc > 1, (p.rows.size() * H - sc) > bottom - y + 4);
 }
 static void drawModal() {
     auto& m = modals.back(); float e = eng->cfg.motion ? std::min(1.f, (now - m.born) * 5) : 1; e = 1 - (1 - e) * (1 - e); SDL_SetRenderDrawColor(R, T->deep.r, T->deep.g, T->deep.b, 170 * e); SDL_RenderFillRect(R, nullptr); auto ls = wrap(m.text, 600, 19); float h = 100 + ls.size() * 27 + m.o.size() * 60, y = 360 - h / 2 + (1 - e) * 22; alpha = e;
@@ -359,19 +516,42 @@ static void drawLogin() {
 static void draw() {
     hits.clear(); background(); logo(36, 24); Item* i = cur(); auto h = [](int k) { return [k] { keys |= k; }; };
     if (eng->cfg.connected()) { string s = model.devices.size() > 1 ? model.devices[1].name : ""; int64_t u = 0; for (auto& d : model.devices) if (!d.me && d.updated > u) { u = d.updated; s = d.name + ": " + ago(u); } text(s, 1244, 32, 17, T->soft, Bold, 1); }
-    if (!emuFilter.empty()) text(emuName(emuFilter), 420, 32, 17, T->neu, Bold, 1);
+    if (!emuFilter.empty()) text(emuFilter == PEND ? "Pendentes" : emuName(emuFilter), 420, 32, 17, T->neu, Bold, 1, 200);
+    if (bg && loaded) { float w = width(bgText, 16, Bold) + 70, x = 640 - w / 2; box(x, 24, w, 34, 17, T->veil); dots(x + 20, 41, 3.5f); text(bgText, x + 50, 31, 16, T->soft, Bold); } // conferindo em segundo plano
+    else if (!offlineMsg.empty() && !vaultOk && eng->cfg.connected()) { string m = "Sem conexão: mostrando a última cópia"; float w = width(m, 16, Bold) + 40, x = 640 - w / 2; box(x, 24, w, 34, 17, fade(T->alert, .25f)); text(m, 640, 31, 16, T->ink, Bold, .5f); hit(x, 24, w, 34, [] { reload(); }); }
     if (!eng->cfg.connected()) { drawFlag(1208, 26, 24); text("Y", 1182, 26, 17, T->soft, Bold); text(lang::english ? "\x02" "English" : "\x02" "Português", 1172, 26, 17, T->soft, Bold, 1); hit(1030, 10, 240, 56, h(Y)); text("Bem-vindo", 640, 236, 40, T->ink, Display, .5f); para("Conecte este Switch ao seu Google Drive. Seus saves passam a ir e voltar entre todos os seus dispositivos.", 640, 300, 620, 21, T->soft, Text, .5f); string b = easyLogin ? "Entrar com o Google" : "Conectar"; float w = width(b, 22, Bold) + 96; box(640 - w / 2, 410, w, 56, 28, T->neu, T->neu2); disc(640 - w / 2 + 34, 438, 15, T->onnew, T->onnew); text("A", 640 - w / 2 + 34, 427, 17, T->neu, Bold, .5f); text(b, 640 - w / 2 + 60, 424, 22, T->onnew, Bold); hit(640 - w / 2, 410, w, 56, h(A)); }
     else if (!failure.empty()) { text("Não consegui abrir o cofre", 640, 250, 32, T->ink, Display, .5f); para(failure, 640, 306, 660, 20, T->soft, Text, .5f); }
+    else if (!loaded && bg) { dots(612, 300, 7); text(bgText, 640, 330, 24, T->ink, Display, .5f); para("Na primeira vez demora um pouco. Depois, a lista aparece na hora e é conferida enquanto você usa.", 640, 372, 620, 19, T->soft, Text, .5f); }
+    else if (loaded && !model.items.empty() && !i) { text("Nada neste filtro", 640, 250, 32, T->ink, Display, .5f); para("L e R trocam o filtro. ZR abre a lista com todos os grupos.", 640, 306, 620, 20, T->soft, Text, .5f); }
     else if (loaded && model.items.empty()) { text("Nenhum save por aqui ainda", 640, 250, 32, T->ink, Display, .5f); para(eng->cfg.emus.empty() ? "Aperte A para escolher onde seus emuladores guardam os saves." : "Confira as pastas dos emuladores nos ajustes, ou envie um save pelo PC.", 640, 306, 620, 20, T->soft, Text, .5f); }
     else if (i) { drawList(); if (history) drawHistory(*i); else drawStage(*i); }
     if (!model.emuErrors.empty() && !history && pages.empty()) text(raw(emuName(model.emuErrors.begin()->first) + ": " + tr(model.emuErrors.begin()->second)), 847, 620, 16, T->alert, Bold, .5f, 780);
     if (pk.on) { hits.clear(); drawPicker(); } if (!pages.empty()) drawPage();
-    float x = 40; if (!modals.empty()) ; else if (!pages.empty()) { x = hint("A", "Escolher", x, h(A)); if (!topPage()->xLabel.empty()) x = hint("X", topPage()->xLabel, x, h(X)); hint("B", "Voltar", x, h(B)); }
-    else if (pk.on) { x = hint("A", "Usar", x, h(A)); x = hint("X", pk.tall ? "Deitada" : "Em pé", x, h(X)); x = hint("Y", "Buscar", x, h(Y)); if (pk.games.size() > 1) x = hint("L R", "Outro jogo", x, h(RR)); if ((int)pk.urls.size() > perPage()) x = hint("ZR", "Mais", x, h(ZR)); x = hint("−", "Imagem do save", x, h(MINUS)); hint("B", "Voltar", x, h(B)); }
-    else if (!failure.empty()) { x = hint("A", "Tentar de novo", x, h(A)); x = hint("−", "Ajustes", x, h(MINUS)); hint("+", "Sair", x, h(PLUS)); }
+    float x = 40; if (!modals.empty()) ; else if (!pages.empty()) { x = hint("A", "Escolher", x, h(A)); if (!topPage()->tabs.empty()) x = hint("L R", "Aba", x, h(RR)); if (!topPage()->xLabel.empty()) x = hint("X", topPage()->xLabel, x, h(X)); hint("B", "Voltar", x, h(B)); }
+    else if (pk.on) { x = hint("A", "Usar", x, h(A)); x = hint("L R", "Formato", x, h(RR)); if (pk.tab < 2) x = hint("Y", "Outro jogo", x, h(Y)); if (pk.tab < 2) x = hint("ZL ZR", "Página", x, h(ZR)); hint("B", "Voltar", x, h(B)); }
+    else if (!failure.empty()) { x = hint("A", "Tentar de novo", x, h(A)); x = hint("+", "Ajustes", x, h(PLUS)); hint("−", "Sair", x, h(MINUS)); }
     else if (history) { x = hint("A", "Restaurar", x, h(A)); x = hint("X", "Fixar ou soltar", x, h(X)); x = hint("Y", "Anotar", x, h(Y)); x = hint("−", "Apagar", x, h(MINUS)); hint("B", "Voltar", x, h(B)); }
-    else { if (!eng->cfg.connected() && easyLogin) x = hint("X", "Outras formas", x, h(X)); if (i) { x = hint("X", "Sincronizar tudo", x, h(X)); x = hint("Y", "Versões", x, h(Y)); x = hint("ZL", "Capa", x, h(ZL)); x = hint("ZR", "Atualizar", x, h(ZR)); if (model.emuNames.size() && eng->cfg.emus.size() > 1) x = hint("L R", "Emulador", x, h(RR)); } x = hint("−", "Ajustes", x, h(MINUS)); hint("+", "Sair", x, h(PLUS)); }
+    else { if (!eng->cfg.connected() && easyLogin) x = hint("X", "Outras formas", x, h(X)); if (i) { x = hint("X", "Sincronizar tudo", x, h(X)); x = hint("Y", "Versões", x, h(Y)); x = hint("ZL", "Capa", x, h(ZL)); x = hint("ZR", "Lista", x, h(ZR)); x = hint("L R", "Filtro", x, h(RR)); } x = hint("+", "Ajustes", x, h(PLUS)); hint("−", "Sair", x, h(MINUS)); }
     if (!modals.empty()) { hits.clear(); drawModal(); } if (job) { hits.clear(); if (login.show) drawLogin(); else drawBusy(); } drawToasts();
+}
+
+// ---------- lista para ir direto a um grupo ou jogo (ZR) ----------
+static bool has(const string& a, const string& b) { auto low = [](string s) { for (auto& c : s) c = tolower((unsigned char)c); return s; }; return low(a).find(low(b)) != string::npos; }
+static void jumpTo(const string& id, const string& filter) { emuFilter = filter; if (!id.empty()) selId = id; history = false; refilter(); pages.clear(); }
+static Page gamesPage(const string& title, const string& filter, function<bool(const Item&)> keep) {
+    Page p{title, "", {}, filter.empty() ? "" : "Mostrar só estes", {}}; if (!filter.empty()) p.x = [filter] { jumpTo("", filter); };
+    vector<const Item*> v; for (auto& i : model.items) if (keep(i)) v.push_back(&i); if (eng->cfg.abc) std::stable_sort(v.begin(), v.end(), [](const Item* a, const Item* b) { return abcLess(a->title, b->title); });
+    for (auto* ip : v) { auto& i = *ip; string why = lockReason(i); p.rows.push_back({raw(i.title), why.empty() ? SHORT[i.state] : "Conferindo", [id = i.id(), filter] { jumpTo(id, filter); }}); }
+    if (p.rows.empty()) p.text = "Nenhum jogo aqui."; return p;
+}
+static Page listPage() {
+    Page p{"Ir para", "Escolha um grupo para ver os jogos dele, ou busque pelo nome.", {}, "", {}}; int pend = 0; vector<string> emus; for (auto& i : model.items) { pend += i.state != core::Synced; if (std::find(emus.begin(), emus.end(), i.emu) == emus.end()) emus.push_back(i.emu); }
+    p.rows.push_back({"Ordem da lista", eng->cfg.abc ? "A a Z" : "Mais recentes", [] { eng->cfg.abc ^= true; saved(); refilter(); }});
+    p.rows.push_back({"Buscar pelo nome", "", [] { string q = keyboard("Nome do jogo", "", 60); if (cancelled(q) || q.empty()) return; open([q] { return gamesPage(tr("Busca") + ": " + q, "", [q](const Item& i) { return has(i.title, q) || has(i.key, q); }); }); }});
+    p.rows.push_back({"Todos os jogos", to_string(model.items.size()), [] { jumpTo("", ""); }});
+    p.rows.push_back({"Pendentes", to_string(pend), [] { open([] { return gamesPage("Pendentes", PEND, [](const Item& i) { return i.state != core::Synced; }); }); }});
+    for (auto& e : emus) { int n = 0; for (auto& i : model.items) n += i.emu == e; p.rows.push_back({raw(emuName(e)), to_string(n), [e] { open([e] { return gamesPage(emuName(e), e, [e](const Item& i) { return i.emu == e; }); }); }}); }
+    p.rows.push_back({"Atualizar do cofre", bg ? "Conferindo agora" : "", [] { pages.clear(); reload(); }}); return p;
 }
 
 static void input() {
@@ -379,20 +559,21 @@ static void input() {
     int d = (keys & DOWN ? 1 : 0) - (keys & UP ? 1 : 0); auto step = [&](int& s, int n) { if (d && n) s = (s + d + n) % n; };
     if (job) return;
     if (!modals.empty()) { auto& m = modals.back(); step(m.sel, m.o.size()); if (keys & A) { auto f = m.o[m.sel].f; modals.pop_back(); f(); } else if (keys & B) { auto f = m.o.back().f; modals.pop_back(); if (f) f(); } return; }
-    if (!pages.empty()) { auto& l = pages.back(); step(l.sel, l.p.rows.size()); if (keys & A) { if (!l.p.rows.empty()) { auto f = l.p.rows[l.sel].f; f(); } } else if (keys & X && l.p.x) { auto f = l.p.x; f(); } else if (keys & (B | PLUS)) back(); return; }
+    if (!pages.empty()) { auto& l = pages.back(); if (l.p.setTab && keys & (L | RR)) { int n = l.p.tabs.size(); l.p.setTab((l.p.tab + (keys & RR ? 1 : n - 1)) % n); l.sel = 0; l.sc.init = false; rebuild(); return; } step(l.sel, l.p.rows.size()); if (keys & A) { if (!l.p.rows.empty()) { auto f = l.p.rows[l.sel].f; f(); } } else if (keys & X && l.p.x) { auto f = l.p.x; f(); } else if (keys & (B | PLUS)) back(); return; }
     if (pk.on) return pickInput();
-    if (keys & PLUS) { quitting = true; return; } if (keys & MINUS && !history) return openSettings(); if (!eng->cfg.connected()) { if (keys & A) { if (easyLogin) googleConnect(); else pageConnect(); } else if (keys & X) pageConnect(); else if (keys & Y) nextLang(); return; }
-    if (!failure.empty()) { if (keys & (A | ZR)) { failure.clear(); reload(); } return; } Item* i = cur(); if (!i) { if (keys & A) pageEmulators(); if (keys & ZR) reload(); return; }
+    if (keys & MINUS && !history) { quitting = true; return; } if (keys & PLUS) return openSettings(); /* + ajustes, − sair */ if (!eng->cfg.connected()) { if (keys & A) { if (easyLogin) googleConnect(); else pageConnect(); } else if (keys & X) pageConnect(); else if (keys & Y) nextLang(); return; }
+    if (!failure.empty()) { if (keys & (A | ZR)) { failure.clear(); reload(); } return; } Item* i = cur(); if (keys & ZR && loaded) return open(listPage); if (!i) { if (keys & A && loaded) pageEmulators(); if (keys & (L | RR) && !emuFilter.empty()) nextFilter(1); return; }
     if (history) {
         if (i->revs.empty()) { history = false; return; } step(rsel, i->revs.size()); Rev r = i->revs[rsel]; Item it = *i;
-        if (keys & B) history = false; else if (keys & A) { if (!it.here) return pageEmulators(); if (r.here) return toast("Esta versão já está neste Switch"); ask("Voltar para esta versão?", "O save de " + when(r.savedAt) + " passa a valer em todos os dispositivos. O atual continua no histórico.", {{"Restaurar", [=] { doPull(it, r.id); }}, {"Cancelar", [] {}}}); }
+        string why = lockReason(it); if (keys & (A | X | Y | MINUS) && !vaultOk) return toast(why + ". Um instante.");
+        if (keys & B) history = false; else if (keys & A) { if (!it.here) return pageEmulators(); if (!why.empty()) return toast(why + ". Um instante."); if (r.here) return toast("Esta versão já está neste Switch"); ask("Voltar para esta versão?", "O save de " + when(r.savedAt) + " passa a valer em todos os dispositivos. O atual continua no histórico.", {{"Restaurar", [=] { doPull(it, r.id); }}, {"Cancelar", [] {}}}); }
         else if (keys & X) { bool p = !r.mark.pinned; run("Salvando", [=] { eng->mark(r.id, [p](core::Mark& m) { m.pinned = p; }); }, [p] { toast(p ? "Versão fixada: nunca será apagada" : "Versão solta"); }); }
         else if (keys & Y) { string n = keyboard("Anotação, ex.: antes do chefe final", r.mark.note, 100); if (!cancelled(n)) run("Salvando", [=] { eng->mark(r.id, [n](core::Mark& m) { m.note = n; }); }); }
         else if (keys & MINUS) { if (!rsel) return toast("Esta é a versão atual; não dá para apagar", true); ask("Apagar esta versão?", when(r.savedAt) + ", de " + r.device + ". Ela some de todos os dispositivos e não volta.", {{"Apagar", [=] { run("Apagando", [=] { eng->mark(r.id, {}, true); }, [] { toast("Versão apagada"); }); }}, {"Cancelar", [] {}}}); modals.back().sel = 1; }
         return;
     }
     if (d) { step(sel, shown.size()); selId = model.items[shown[sel]].id(); } if (keys & L) nextFilter(-1); if (keys & RR) nextFilter(1);
-    if (keys & A) primary(*i); else if (keys & ZL) openPicker(*i); else if (keys & X) syncAll(); else if (keys & (Y | RIGHT)) { if (!i->revs.empty()) { history = true; rsel = 0; } } else if (keys & ZR) reload();
+    if (keys & A) primary(*i); else if (keys & ZL) openPicker(*i); else if (keys & X) syncAll(); else if (keys & (Y | RIGHT)) { if (!i->revs.empty()) { history = true; rsel = 0; } }
 }
 
 // Na primeira vez, acha o PPSSPP sozinho quando só existe uma pasta possível.
@@ -413,9 +594,11 @@ int main(int argc, char** argv) {
     R = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
 #endif
     SDL_SetRenderDrawBlendMode(R, SDL_BLENDMODE_BLEND); int rc = 0;
-    try { core::Engine e(dir); eng = &e; for (auto& t : THEMES) if (e.cfg.theme == t.id) T = &t; e.progress = [](const string& s) { std::lock_guard<std::mutex> g(pm); progressText = s; }; firstRun(); lang::load(fontDir + "en.txt"); applyLang(); songStart(); { string a, b; easyLogin = googleFile(a, b); } if (e.cfg.connected()) { if (e.cfg.syncOnOpen) syncAll(); else reload(); }
+    try { core::Engine e(dir); eng = &e; for (auto& t : THEMES) if (e.cfg.theme == t.id) T = &t; e.progress = [](const string& s) { if (bg && SDL_ThreadID() == bgTid) { std::lock_guard<std::mutex> g(bg->m); bg->text = s; } else { std::lock_guard<std::mutex> g(pm); progressText = s; } }; // cada linha de execução tem o seu aviso
+        firstRun(); big = e.cfg.bigText ? 1.12f : 1; lang::load(fontDir + "en.txt"); applyLang(); songStart(); { string a, b; easyLogin = googleFile(a, b); }
+        if (e.cfg.connected()) { e.noNet = true; try { if (e.loadCache()) { model = e.model(); loaded = true; refilter(); } } catch (const std::exception&) {} e.noNet = false; startBg(e.cfg.syncOnOpen, true); } // a lista aparece na hora; a conferência vem depois
         uint32_t last = SDL_GetTicks(); float hold = 0; int held = 0; (void)hold; (void)held;
-        while (!quitting || job) {
+        while (!quitting || job || bg) {
             keys = 0; tapped = false; SDL_Event ev; while (SDL_PollEvent(&ev)) if (ev.type == SDL_QUIT) quitting = true;
 #ifdef __SWITCH__
             if (!appletMainLoop()) quitting = true;
@@ -426,9 +609,9 @@ int main(int argc, char** argv) {
 #else
             dt = 1 / 30.f; (void)last; if (!job || login.show) { static int wait = 0; if (wait > 0) wait--; else if (sp < script.size()) { string s = script[sp++]; static const std::map<string, int> N = {{"A", A}, {"B", B}, {"X", X}, {"Y", Y}, {"UP", UP}, {"DOWN", DOWN}, {"L", L}, {"R", RR}, {"+", PLUS}, {"-", MINUS}, {"ZR", ZR}, {"ZL", ZL}, {"LEFT", LEFT}, {"RIGHT", RIGHT}}; if (s == "w") wait = 20; else if (s.rfind("tap:", 0) == 0) { tapped = true; sscanf(s.c_str(), "tap:%fx%f", &tap.x, &tap.y); } else if (s.rfind("shot:", 0) == 0) { SDL_Surface* u = SDL_CreateRGBSurfaceWithFormat(0, 1920, 1080, 32, SDL_PIXELFORMAT_ARGB8888); draw(); SDL_RenderReadPixels(R, nullptr, u->format->format, u->pixels, u->pitch); IMG_SavePNG(u, s.substr(5).c_str()); SDL_FreeSurface(u); } else if (N.count(s)) keys = N.at(s); } else quitting = true; } else SDL_Delay(5);
 #endif
-            now += dt; pollJob(); pollUpdate(); input(); SDL_SetRenderDrawColor(R, 0, 0, 0, 255); SDL_RenderClear(R); draw(); SDL_RenderPresent(R); endFrame();
+            now += dt; pollJob(); pollBg(); pollUpdate(); input(); SDL_SetRenderDrawColor(R, 0, 0, 0, 255); SDL_RenderClear(R); draw(); SDL_RenderPresent(R); endFrame();
         }
-        songStop(); if (upd.th) SDL_WaitThread(upd.th, nullptr); if (pk.on) pickClose(); eng = nullptr;
+        songStop(); if (pk.on) pickClose(); pwStop(); { std::lock_guard<std::recursive_mutex> g(engM); if (loaded && everOk) e.saveCache(); } core::nativeExit(); if (upd.th) SDL_WaitThread(upd.th, nullptr); eng = nullptr;
     } catch (const std::exception& e) { songStop(); SDL_Log("%s", e.what()); rc = 1;
 #ifdef __SWITCH__
         ErrorApplicationConfig c; errorApplicationCreate(&c, tr("O SaveTide não conseguiu abrir.").c_str(), tr(e.what()).c_str()); errorApplicationShow(&c);

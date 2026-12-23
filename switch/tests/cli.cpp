@@ -32,6 +32,10 @@ int main(int c, char** v) {
         if (cmd == "pick") { g.refresh(); g.pickCover(v[3], atoi(v[4]), v[5], string(v[6]) == "v", v[7]); return 0; }
         if (cmd == "drop") { g.refresh(); g.dropCover(v[3]); return 0; }
         if (cmd == "update") { updateBase = v[3]; auto u = latestUpdate(); if (!newer(u.version, v[4])) { puts("em dia"); return 0; } downloadUpdate(u, v[5], [](int) {}); printf("%s %d\n", u.version.c_str(), swapUpdate(v[5])); return 0; }
+        if (cmd == "native") { g.cfg.emus = {{"switch", "Jogos do Switch", "switch", v[3], true}}; g.saveConfig(); return 0; } // só os jogos do console, do usuário v[3]
+        if (cmd == "users") { for (auto& u : nativeUsers()) printf("%s %s\n", u.id.c_str(), u.name.c_str()); return 0; }
+        if (cmd == "npush") { g.push("switch", v[3]); return 0; }
+        if (cmd == "npull") { g.pull("switch", v[3], c > 4 ? v[4] : ""); return 0; }
         if (cmd == "push") { g.push("ppsspp", v[3]); return 0; }
         if (cmd == "pull") { g.pull("ppsspp", v[3], c > 4 ? v[4] : ""); return 0; }
         g.refresh(); auto m = g.model(); static const char* S[] = {"synced", "localNewer", "cloudNewer", "localOnly", "cloudOnly", "conflict"};

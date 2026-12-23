@@ -10,7 +10,10 @@ Emulator saves that follow you between PC and Nintendo Switch, stored in your ow
 - Keeps many versions of a game in one folder; restore, pin or annotate any of them
 - Asks you when both sides changed, and keeps the replaced save in the history
 - Choose the save folder of each emulator (PPSSPP first; RetroArch and others supported)
-- Optional game covers from SteamGridDB, changeable on both devices
+- Cloud saves for the Switch's own games too, like PlayStation Plus: back up, keep versions and continue on another console
+- The same Switch saves work with Ryujinx, Eden, Citron and yuzu on PC, both ways; emulator-only files stay on the PC
+- Opens instantly on both devices and checks in the background; only the game being checked waits
+- Optional game covers from SteamGridDB, changeable on both devices: any size, animated covers and wide banners
 - Built-in updates, always with your confirmation
 - English and Brazilian Portuguese
 
@@ -32,9 +35,10 @@ Close the game on the Switch, open SaveTide and press **X** to sync. On the PC, 
 | A | Main action for the selected game |
 | X | Sync all |
 | Y | Versions |
-| ZL / ZR | Change cover / refresh |
-| L / R | Filter by emulator |
-| − / + | Settings / exit |
+| ZL | Change cover (grid with preview; L/R format, Y other game) |
+| ZR | List: search by name, pending, each emulator and its games |
+| L / R | Filter: all, pending, each emulator (A–Z order in the ZR list) |
+| + / − | Settings, tabs switched with L/R / exit |
 
 `SaveTide.exe --help` lists the command-line options. A full guide in Portuguese is in [LEIA-ME.md](LEIA-ME.md).
 
@@ -47,7 +51,7 @@ cd switch  && make                  # devkitPro with the SDL2, SDL2_ttf, SDL2_im
 cd pc      && go test ./...
 ```
 
-Integration tests that run the Switch core against the PC app and a simulated Google Drive are in `switch/tests`.
+Integration tests (including two simulated consoles for native Switch saves) that run the Switch core against the PC app and a simulated Google Drive are in `switch/tests`.
 
 ## Privacy
 

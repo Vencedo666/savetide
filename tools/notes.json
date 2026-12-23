@@ -1,11 +1,15 @@
 {
- "version": "0.7.0",
+ "version": "0.9.1",
  "pt": [
-  "Avisa quando há versão nova e atualiza com a sua confirmação",
-  "Troca de capas direto no Switch (ZL)"
+  "Capas de qualquer tamanho, capas animadas e banners largos para a capa deitada",
+  "Ordem alfabética na lista (PC e Switch), dentro do filtro escolhido",
+  "Switch: + abre os ajustes e − sai; abas dos ajustes no alto, trocadas com L e R",
+  "Saves do Switch também no Ryujinx, Eden, Citron e yuzu do PC; Switch abre na hora e confere em segundo plano"
  ],
  "en": [
-  "Tells you when there is a new version and updates with your confirmation",
-  "Change covers right on the Switch (ZL)"
+  "Covers of any size, animated covers and wide banners for landscape covers",
+  "Alphabetical order in the list (PC and Switch), inside the chosen filter",
+  "Switch: + opens settings and − exits; settings tabs on top, switched with L and R",
+  "Switch saves also work with Ryujinx, Eden, Citron and yuzu on PC; Switch opens instantly and checks in the background"
  ]
 }

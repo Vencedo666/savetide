@@ -164,7 +164,7 @@ func (g *Engine) SetConfig(f func(*Config) error) error {
 		if e.ID == "" || e.ID != Slug(e.ID) || seen[e.ID] {
 			return fmt.Errorf("identificador de emulador inválido ou repetido: %q", e.ID)
 		}
-		if _, ok := map[string]bool{KindPSP: true, KindFolders: true, KindFiles: true, KindSingle: true}[e.Kind]; !ok {
+		if _, ok := map[string]bool{KindPSP: true, KindFolders: true, KindFiles: true, KindSingle: true, KindSwitch: true}[e.Kind]; !ok {
 			return errors.New("tipo de pasta desconhecido")
 		}
 		if !filepath.IsAbs(e.Path) || filepath.Dir(e.Path) == e.Path {
@@ -543,7 +543,20 @@ func (g *Engine) pull(emu, key, id string, got []byte) error {
 			return fmt.Errorf("não consegui guardar o save atual antes de trocar, então parei: %w", err)
 		}
 	}
-	if err = Replace(e, l, files); err != nil {
+	target := e
+	if e.Kind == KindSwitch { // grava na pasta do save que o emulador já criou
+		dir := ""
+		if l != nil {
+			dir = l.Dir
+		} else if m, err := switchSaves(SwitchBase(e.Path)); err == nil {
+			dir = m[key]
+		}
+		if dir == "" {
+			return fmt.Errorf("abra o jogo uma vez no %s, para ele criar o save; depois baixe daqui", e.Name)
+		}
+		target = Emulator{ID: e.ID, Name: e.Name, Kind: e.Kind, Path: dir}
+	}
+	if err = Replace(target, l, files); err != nil {
 		return err
 	}
 	g.setBase(k, r.Hash)

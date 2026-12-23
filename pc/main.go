@@ -26,7 +26,7 @@ import (
 	"savetide/core"
 )
 
-const Version = "0.7.0"
+const Version = "0.9.1"
 
 const help = `SaveTide ` + Version + ` - saves de emulador entre PC e Nintendo Switch
 
@@ -583,7 +583,7 @@ func (a *app) routes(host string) http.Handler {
 				http.Error(w, "sem imagem", 404)
 				return
 			}
-			w.Header().Set("Content-Type", map[string]string{".jpg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}[core.ImageExt(b)])
+			w.Header().Set("Content-Type", map[string]string{".jpg": "image/jpeg", ".png": "image/png", ".webp": "image/webp", ".gif": "image/gif"}[core.ImageExt(b)])
 			w.Header().Set("X-Content-Type-Options", "nosniff")
 			w.Header().Set("Cache-Control", "max-age=86400")
 			w.Write(b)

@@ -16,7 +16,8 @@ static bool noGame(const string& t) { // cartões com vários jogos e códigos: 
 string coverQuery(const string& title) {
     auto c = title.rfind('/'); string t = c == string::npos ? title : title.substr(c + 1); if (noGame(t)) return ""; t = squeeze(t); if (t.size() > 2 && t[t.size() - 2] == '_' && dig(t.back())) t.resize(t.size() - 2);
     string o; for (size_t i = 0; i < t.size(); i++) { const char *op = "([{", *cl = ")]}", *p = strchr(op, t[i]); size_t e; if (p && (e = t.find(cl[p - op], i)) != string::npos) { o += ' '; i = e; } else o += t[i]; }
-    for (const char* s : {"™", "®", "©"}) for (size_t i; (i = o.find(s)) != string::npos;) o.erase(i, strlen(s)); for (auto& x : o) if (x == '_') x = ' '; o = squeeze(o);
+    for (const char* s : {"™", "®", "©"}) for (size_t i; (i = o.find(s)) != string::npos;) o.erase(i, strlen(s));
+    for (size_t i; (i = o.find("×")) != string::npos;) o.replace(i, strlen("×"), " x "); // HUNTER×HUNTER for (auto& x : o) if (x == '_') x = ' '; o = squeeze(o);
     auto i = o.find(", The"); if (i != string::npos) o = "The " + o.substr(0, i) + o.substr(i + 5); return o.size() < 2 ? "" : o;
 }
 static vector<string> words(const string& s) {
@@ -32,36 +33,45 @@ int bestGame(const string& q, const vector<std::pair<int64_t, string>>& g) { // 
 static string enc(const string& s) { string o; char t[4]; for (unsigned char c : s) if (isalnum(c) || strchr("-_.~", c)) o += c; else { snprintf(t, 4, "%%%02X", c); o += t; } return o; }
 static json ask(const string& key, const string& p) {
     Request q; q.method = "GET"; q.url = sgdbApi + p; q.bearer = key; q.timeout = 20; Reply r; try { r = request(q); } catch (const NetError& e) { throw Error("o SteamGridDB não respondeu"); }
-    if (r.code == 401 || r.code == 403) throw Error("o SteamGridDB não aceitou a chave; confira no PC"); if (r.code == 404) return json::array(); json j = json::parse(r.body.begin(), r.body.end(), nullptr, false);
+    if (r.code == 401 || r.code == 403) throw Error("o SteamGridDB não aceitou a chave; confira se ela foi copiada inteira"); if (r.code == 404) return json::array(); json j = json::parse(r.body.begin(), r.body.end(), nullptr, false);
     if (r.code != 200 || !j.is_object() || !j.contains("data") || !j["data"].is_array()) throw Error("o SteamGridDB recusou (código " + std::to_string(r.code) + ")"); return j["data"];
 }
-string imageExt(const Bytes& b) { if (b.size() < 12) return ""; if (b[0] == 0xFF && b[1] == 0xD8) return ".jpg"; if (!memcmp(&b[0], "\x89PNG", 4)) return ".png"; return !memcmp(&b[0], "RIFF", 4) && !memcmp(&b[8], "WEBP", 4) ? ".webp" : ""; }
+string imageExt(const Bytes& b) { if (b.size() < 12) return ""; if (b[0] == 0xFF && b[1] == 0xD8) return ".jpg"; if (!memcmp(&b[0], "\x89PNG", 4)) return ".png"; if (!memcmp(&b[0], "GIF8", 4)) return ".gif"; return !memcmp(&b[0], "RIFF", 4) && !memcmp(&b[8], "WEBP", 4) ? ".webp" : ""; }
 static bool host(const string& u) { string o = sgdbApi.substr(0, sgdbApi.find('/', 8) + 1); if (u.compare(0, o.size(), o) == 0) return true; if (u.compare(0, 8, "https://")) return false; auto e = u.find('/', 8); if (e == string::npos) return false; string h = u.substr(8, e - 8), d = ".steamgriddb.com"; return (h.size() > d.size() && h.find_first_of("@:\\?#") == string::npos && h.substr(h.size() - d.size()) == d) || u.compare(0, 37, "https://s3.amazonaws.com/steamgriddb/") == 0; }
-static const char* DIM[] = {"460x215,920x430", "600x900,342x482,660x930"}; // deitada, em pé
-static vector<string> grids(const string& key, int64_t game, const char* dim) {
-    vector<string> o; for (auto& g : ask(key, "/grids/game/" + std::to_string(game) + "?dimensions=" + dim + "&types=static&nsfw=false&humor=false&mimes=image/png,image/jpeg,image/webp")) if (g.is_object() && g.contains("thumb") && g["thumb"].is_string() && host(g["thumb"])) o.push_back(g["thumb"]); return o;
+// Opções de um formato, de qualquer tamanho: no formato pedido, depois as animadas, os banners largos (só deitada)
+// e por fim as quadradas, que servem nos dois. Animada usa o arquivo inteiro: a miniatura delas pode vir parada.
+template <class T> static T jv(const json& j, const char* k, T d) { try { auto i = j.find(k); if (i != j.end() && !i->is_null()) return i->get<T>(); } catch (const json::exception&) {} return d; }
+static vector<string> grids(const string& key, int64_t game, bool tall, bool anim) {
+    auto orient = [](int w, int h) { return h * 100 > w * 115 ? 'v' : w * 100 > h * 115 ? 'h' : 's'; }; char want = tall ? 'v' : 'h'; vector<string> out, sq; string g = std::to_string(game), q = "&nsfw=false&humor=false";
+    auto add = [&](const json& l, bool animated, bool heroes) { for (auto& x : l) { if (!x.is_object()) continue; string u = animated ? jv<string>(x, "url", "") : jv<string>(x, "thumb", ""); if (u.empty() || !host(u)) continue; char o = orient(jv<int>(x, "width", 0), jv<int>(x, "height", 0)); if (o == want) out.push_back(u); else if (o == 's' && !heroes) sq.push_back(u); } };
+    add(ask(key, "/grids/game/" + g + "?types=static" + q), false, false);
+    try { if (anim) add(ask(key, "/grids/game/" + g + "?types=animated" + q), true, false); if (!tall) add(ask(key, "/heroes/game/" + g + "?types=static" + q), false, true); } catch (const Error&) {} // extras: sem eles, fica o que veio
+    out.insert(out.end(), sq.begin(), sq.end()); return out;
 }
 static Bytes fetch(const string& u) {
-    if (!host(u)) return {}; Request q; q.method = "GET"; q.url = u; q.timeout = 30; Reply r; try { r = request(q); } catch (const NetError&) { throw Error("a imagem do SteamGridDB não veio"); } if (r.code != 200 || r.body.size() > (4u << 20) || imageExt(r.body).empty()) return {}; return std::move(r.body);
+    if (!host(u)) return {}; Request q; q.method = "GET"; q.url = u; q.timeout = 30; Reply r; try { r = request(q); } catch (const NetError&) { throw Error("a imagem do SteamGridDB não veio"); } if (r.code != 200 || r.body.size() > (16u << 20) || imageExt(r.body).empty()) return {}; return std::move(r.body);
 }
-static Bytes image(const string& key, int64_t game, const char* dim) { auto g = grids(key, game, dim); return g.empty() ? Bytes() : fetch(g[0]); }
+static Bytes image(const string& key, int64_t game, bool tall) { auto g = grids(key, game, tall, false); return g.empty() ? Bytes() : fetch(g[0]); }
 vector<std::pair<string, string>> Engine::coverTodo() { // jogo -> nome a buscar
     vector<std::pair<string, string>> o; if (sgKey.empty()) return o; std::map<string, string> t, byKey; for (auto& [e, ls] : locals) for (auto& [k, l] : ls) t[e + "/" + k] = l.title; for (auto& [k, v] : items) if (!v.empty() && !t.count(k)) t[k] = v[0].title;
     for (auto& [k, n] : t) if (!coverQuery(n).empty()) byKey[k.substr(k.find('/') + 1)] = n; // save states só têm o código: usa o nome do save normal
     for (auto& [k, n] : t) if (!covers.count(k)) { string q = coverQuery(n); if (q.empty()) { auto b = byKey.find(k.substr(k.find('/') + 1)); if (b != byKey.end()) q = coverQuery(b->second); } if (!q.empty()) o.push_back({k, q}); } return o;
 }
-vector<std::pair<int64_t, string>> Engine::searchCovers(const string& q) {
-    if (sgKey.empty()) throw Error("conecte o SteamGridDB no PC, em Ajustes, Capas"); vector<std::pair<int64_t, string>> g; string s = q; std::replace(s.begin(), s.end(), '/', ' ');
-    for (auto& x : ask(sgKey, "/search/autocomplete/" + enc(s))) if (x.is_object() && x.contains("id") && x["id"].is_number_integer() && x.contains("name") && x["name"].is_string()) g.push_back({x["id"], x["name"]}); return g;
+vector<std::pair<int64_t, string>> searchCoversWith(const string& key, const string& q) {
+    vector<std::pair<int64_t, string>> g; string s = q; std::replace(s.begin(), s.end(), '/', ' ');
+    for (auto& x : ask(key, "/search/autocomplete/" + enc(s))) if (x.is_object() && x.contains("id") && x["id"].is_number_integer() && x.contains("name") && x["name"].is_string()) g.push_back({x["id"], x["name"]}); return g;
 }
-vector<string> Engine::coverChoices(int64_t game, bool tall) { auto g = grids(sgKey, game, DIM[tall]); if (g.size() > 36) g.resize(36); return g; }
+vector<std::pair<int64_t, string>> Engine::searchCovers(const string& q) { if (sgKey.empty()) throw Error("conecte o SteamGridDB em Ajustes, Capas"); return searchCoversWith(sgKey, q); }
+vector<string> coverChoicesFor(const string& key, int64_t game, bool tall) { auto g = grids(key, game, tall, true); if (g.size() > 60) g.resize(60); return g; }
+vector<string> Engine::coverChoices(int64_t game, bool tall) { return coverChoicesFor(sgKey, game, tall); }
 static string optionFile(const string& dir, const string& u) { return dir + "/icons/opcoes/" + pathTag(u).substr(0, 24) + ".img"; }
-string Engine::coverOption(const string& u) { string f = optionFile(dir, u); if (exists(f)) return f; auto b = fetch(u); if (b.empty()) return ""; mkdirs(dir + "/icons/opcoes"); writeFile(f, b.data(), b.size()); return f; }
+string Engine::coverOption(const string& u) { return coverOptionAt(dir, u); }
+string coverOptionAt(const string& dir, const string& u) { string f = optionFile(dir, u); if (exists(f)) return f; auto b = fetch(u); if (b.empty()) return ""; mkdirs(dir + "/icons/opcoes"); writeFile(f, b.data(), b.size()); return f; }
 void Engine::clearOptions() { removeTree(dir + "/icons/opcoes"); }
 string Engine::coverName(const string& k) { auto i = covers.find(k); return i != covers.end() && i->second.is_object() && i->second.contains("name") && i->second["name"].is_string() ? i->second["name"].get<string>() : ""; }
 void Engine::pickCover(const string& k, int64_t game, const string& name, bool tall, const string& url) { // a outra orientação usa a primeira opção do mesmo jogo, como no PC
     json c = {{"game", game}, {"name", name}}; string d = "covers/" + cleanName(k.substr(0, k.find('/'))) + "/" + cleanName(k.substr(k.find('/') + 1)); string key = sgKey, f = optionFile(dir, url); Bytes mine = exists(f) ? readFile(f) : fetch(url); if (mine.empty()) throw Error("a imagem do SteamGridDB não veio");
-    Bytes other = image(key, game, DIM[!tall]); open(); progress("Guardando as capas");
+    Bytes other = image(key, game, !tall); open(); progress("Guardando as capas");
     auto keep = [&](const char* s, const Bytes& m) { if (m.empty()) return; string p = d + "/" + s + "-" + pathTag(std::to_string(nowMs()) + k + s).substr(0, 10) + imageExt(m); put(p, m, true); writeFile(coverFile(p), m.data(), m.size()); c[s] = p; }; keep(tall ? "v" : "h", mine); keep(tall ? "h" : "v", other); setCover(k, c);
 }
 void Engine::dropCover(const string& k) { open(); setCover(k, {{"off", true}}); }
@@ -72,7 +82,7 @@ int Engine::fetchCovers(std::function<bool()> stop) {
         if (stop()) break; progress("Buscando capas, " + std::to_string(++i) + " de " + std::to_string(todo.size()));
         try { json c = {{"none", true}}; auto g = searchCovers(q);
             int b = bestGame(q, g); if (b >= 0) { c = {{"game", g[b].first}, {"name", g[b].second}}; string d = "covers/" + cleanName(k.substr(0, k.find('/'))) + "/" + cleanName(k.substr(k.find('/') + 1)); bool got = false;
-                for (auto& [s, dim] : {std::pair<const char*, const char*>{"h", DIM[0]}, {"v", DIM[1]}}) { Bytes m = image(sgKey, g[b].first, dim); if (m.empty()) continue; string p = d + "/" + s + "-" + pathTag(std::to_string(nowMs()) + k + s).substr(0, 10) + imageExt(m); put(p, m, true); writeFile(coverFile(p), m.data(), m.size()); c[s] = p; got = true; }
+                for (auto& [s, tl] : {std::pair<const char*, bool>{"h", false}, {"v", true}}) { Bytes m = image(sgKey, g[b].first, tl); if (m.empty()) continue; string p = d + "/" + s + "-" + pathTag(std::to_string(nowMs()) + k + s).substr(0, 10) + imageExt(m); put(p, m, true); writeFile(coverFile(p), m.data(), m.size()); c[s] = p; got = true; }
                 if (got) n++; else c["none"] = true; }
             c["at"] = ++seq; me["covers"][k] = c; any = true;
         } catch (const Error& e) { err = e.what(); break; }
@@ -82,7 +92,7 @@ int Engine::fetchCovers(std::function<bool()> stop) {
 string Engine::coverFile(const string& p) { return dir + "/icons/" + pathTag(p).substr(0, 24) + ".img"; }
 string Engine::coverFor(const string& k) { // caminho local da capa; baixa do cofre se preciso
     auto i = covers.find(k); if (cfg.thumb == "save" || i == covers.end()) return ""; auto& c = i->second; if (val2(c, "off")) return ""; auto s = [&](const char* n) { return c.contains(n) && c[n].is_string() ? c[n].get<string>() : string(); }; string p = s(cfg.thumb == "v" ? "v" : "h"); if (p.empty()) p = s(cfg.thumb == "v" ? "h" : "v"); if (p.empty()) return "";
-    string f = coverFile(p); if (exists(f)) return f; try { Bytes b; if (get(p, b) && !imageExt(b).empty()) { writeFile(f, b.data(), b.size()); return f; } } catch (const Error&) {} return "";
+    string f = coverFile(p); if (exists(f)) return f; if (noNet) return ""; try { Bytes b; if (get(p, b) && !imageExt(b).empty()) { writeFile(f, b.data(), b.size()); return f; } } catch (const Error&) {} return "";
 }
 bool Engine::val2(const json& j, const char* k) { return j.contains(k) && j[k] == true; }
 }

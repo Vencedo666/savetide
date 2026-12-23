@@ -52,19 +52,19 @@ struct Rev {
 enum State { Synced, LocalNewer, CloudNewer, LocalOnly, CloudOnly, Conflict };
 
 struct Item {
-    string emu, key, title, icon; State state = Synced; bool hasLocal = false, here = false;
+    string emu, key, title, icon, saveIcon, coverName; State state = Synced; bool hasLocal = false, here = false;
     int64_t localAt = 0, localSize = 0; vector<Rev> revs;
     string id() const { return emu + "/" + key; }
 };
-struct Device { string name; int64_t updated; bool me; int sent; };
+struct Device { string id, name; int64_t updated; bool me; int sent; };
 struct Result { int sent = 0, received = 0, conflicts = 0; vector<string> errors; };
 struct Config {
     string deviceId, deviceName = "Switch", mode, url, user, pass, gId, gSecret, gRefresh, theme = "mare", thumb = "v", lang; // thumb: v = capa em pé, h = deitada, save = imagem do save
     // mode: gdrive, pc ou webdav
-    vector<Emulator> emus; int keep = 20, volume = 40; bool music = true, motion = true, confirm = true, syncOnOpen = false, updates = true;
+    vector<Emulator> emus; int keep = 20, volume = 40; bool music = true, motion = true, confirm = true, syncOnOpen = false, updates = true, bigText = false, abc = false; // abc: lista em ordem alfabética
     bool connected() const { return mode == "gdrive" ? !gRefresh.empty() : !url.empty(); }
 };
-struct Model { bool tall = false; vector<Item> items; vector<Device> devices; std::map<string, string> emuNames, emuKinds, emuErrors; vector<string> warnings; };
+struct Model { bool tall = false, covers = false; string coverKey; vector<Item> items; vector<Device> devices; std::map<string, string> emuNames, emuKinds, emuErrors; vector<string> warnings; };
 // ---------- rede ----------
 struct Request { string method, url, user, pass, bearer, type, depth; const Bytes* body = nullptr; long timeout = 120; bool follow = false; std::function<void(int64_t, int64_t)> progress; }; // follow: segue redirecionamentos, em conexão própria
 struct Reply { int code = 0; Bytes body; string location; string text() const { return string(body.begin(), body.end()); } };
@@ -104,6 +104,11 @@ string coverQuery(const string& title);      // "" = não dá para saber que jog
 int bestGame(const string& q, const vector<std::pair<int64_t, string>>& g);
 string imageExt(const Bytes& b);
 string cleanName(const string& s);
+vector<std::pair<int64_t, string>> searchCoversWith(const string& key, const string& q);
+vector<string> coverChoicesFor(const string& key, int64_t game, bool tall); // sem o motor: pode rodar em paralelo
+string coverOptionAt(const string& dir, const string& url);
+// Lembra o código de cada arquivo pelo tamanho e data: só relê o que mudou (hashes.json).
+void loadHashes(const string& dir); void saveHashes();
 
 struct Found { string name, host; int port; };
 
@@ -115,10 +120,19 @@ public:
     std::function<void(const string&)> progress = [](const string&) {};
     void saveConfig();
     void refresh();                          // relê cofre e pastas
+    // Abertura rápida: a cópia guardada no cartão aparece na hora; depois o cofre e cada emulador são conferidos.
+    bool loadCache();                        // false = sem cópia deste cofre
+    void saveCache();
+    void openVault();                        // só o cofre (rede)
+    void scanEmu(const Emulator& e);         // só um emulador (cartão)
+    bool noNet = false;                      // model() sem baixar nada
     Model model();                           // cópia para a tela desenhar
     void push(const string& emu, const string& key);
     void pull(const string& emu, const string& key, const string& rev = "");
-    Result syncAll();
+    Result syncAll(bool fresh = false, std::function<void(const string&)> onItem = {}); // fresh: cofre e pastas acabaram de ser lidos
+    void removeDevice(const string& id);     // as versões dele passam para este Switch
+    void setCoverKey(const string& key);     // testa e guarda a chave do SteamGridDB
+    string coverKey() const { return sgKey; }
     void mark(const string& rev, std::function<void(Mark&)> f, bool del = false);
     void testConnection();
     vector<std::pair<string, string>> coverTodo(); // jogos ainda sem capa
@@ -146,6 +160,7 @@ private:
     void open(); void merge(); void saveJournal(); void scanAll();
     State compare(const string& k, const string& local);
     const Emulator* emu(const string& id);
+    void rescan(const string& emu);
     void pushInner(const string& emu, const string& key, bool autoBak);
     void pullInner(const string& emu, const string& key, const string& rev);
     bool hold = false, pending = false; vector<string> trash; vector<std::pair<string, string>> newBases; void flush(); // junta vários envios numa gravação só do diário
@@ -154,6 +169,17 @@ private:
     int http(const string& method, const string& path, const Bytes* body, Bytes& out, long timeout = 120);
     vector<string> list(const string& d); bool get(const string& p, Bytes& out); void put(const string& p, const Bytes& b, bool fresh = false); void del(const string& p);
 };
+
+// Saves dos jogos do próprio Switch (native.cpp)
+extern string nativeDir;
+struct NativeUser { string id, name; };
+vector<NativeUser> nativeUsers();                     // o último a jogar vem primeiro
+std::map<string, Local> scanNative(const Emulator& e); // e.path = usuário
+void replaceNative(const Emulator& e, const string& key, const vector<NewFile>& files);
+string nativeHash(const vector<File>& f, const vector<string>& h);
+size_t nativeLimit();                                 // maior save que cabe na memória deste modo de abertura
+void nativeExit();
+struct NativeMount { string root; NativeMount(const string& user, const string& key); ~NativeMount(); void commit(); NativeMount(const NativeMount&) = delete; };
 
 struct Preset { string id, name, kind; vector<string> paths; };
 const vector<Preset>& presets();

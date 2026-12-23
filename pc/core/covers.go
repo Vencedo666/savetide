@@ -49,10 +49,12 @@ type SGDBGame struct {
 }
 
 type SGDBImage struct {
-	ID     int64  `json:"id"`
-	Thumb  string `json:"thumb"`
-	Width  int    `json:"width"`
-	Height int    `json:"height"`
+	ID       int64  `json:"id"`
+	Thumb    string `json:"thumb"`
+	URL      string `json:"url,omitempty"`
+	Width    int    `json:"width"`
+	Height   int    `json:"height"`
+	Animated bool   `json:"animated,omitempty"`
 }
 
 // ---------- nomes ----------
@@ -75,6 +77,7 @@ func CoverQuery(title string) string {
 	for _, s := range []string{"™", "®", "©"} {
 		t = strings.ReplaceAll(t, s, "")
 	}
+	t = strings.ReplaceAll(t, "×", " x ") // HUNTER×HUNTER
 	t = strings.Join(strings.Fields(strings.ReplaceAll(t, "_", " ")), " ")
 	if a, b, ok := strings.Cut(t, ", The"); ok {
 		t = "The " + a + b
@@ -201,13 +204,69 @@ func SGDBSearch(key, q string) (g []SGDBGame, err error) {
 	return
 }
 
-func SGDBGrids(key string, game int64, tall bool) (im []SGDBImage, err error) {
-	dim := "460x215,920x430"
-	if tall {
-		dim = "600x900,342x482,660x930"
+// orient diz o formato pela proporção: 'v' em pé, 'h' deitada, 's' quase quadrada.
+func orient(w, h int) byte {
+	switch {
+	case h*100 > w*115:
+		return 'v'
+	case w*100 > h*115:
+		return 'h'
 	}
-	err = sgdb(key, fmt.Sprintf("/grids/game/%d?dimensions=%s&types=static&nsfw=false&humor=false&mimes=image/png,image/jpeg,image/webp", game, dim), &im)
-	return
+	return 's'
+}
+
+// SGDBGrids lista as capas estáticas de um formato, de qualquer tamanho (a capa automática usa a primeira).
+func SGDBGrids(key string, game int64, tall bool) ([]SGDBImage, error) {
+	return sgdbList(key, game, tall, false)
+}
+
+// sgdbList junta, nesta ordem: capas no formato pedido (qualquer tamanho), as animadas, os banners largos
+// (só para a deitada) e por fim as quadradas, que servem nos dois formatos. Animada usa o arquivo inteiro,
+// porque a miniatura delas pode vir parada.
+func sgdbList(key string, game int64, tall, anim bool) ([]SGDBImage, error) {
+	var lists [3][]SGDBImage
+	paths := []string{fmt.Sprintf("/grids/game/%d?types=static&nsfw=false&humor=false", game), "", ""}
+	if anim {
+		paths[1] = fmt.Sprintf("/grids/game/%d?types=animated&nsfw=false&humor=false", game)
+	}
+	if !tall {
+		paths[2] = fmt.Sprintf("/heroes/game/%d?types=static&nsfw=false&humor=false", game)
+	}
+	err := each(3, 3, func(i int) error {
+		if paths[i] == "" {
+			return nil
+		}
+		return sgdb(key, paths[i], &lists[i])
+	})
+	if err != nil && len(lists[0]) == 0 {
+		return nil, err
+	}
+	want := byte('h')
+	if tall {
+		want = 'v'
+	}
+	var out, sq []SGDBImage
+	add := func(x SGDBImage, heroes bool) {
+		if x.Animated && x.URL != "" {
+			x.Thumb = x.URL
+		}
+		if !sgdbHost(x.Thumb) {
+			return
+		}
+		switch o := orient(x.Width, x.Height); {
+		case o == want:
+			out = append(out, x)
+		case o == 's' && !heroes:
+			sq = append(sq, x)
+		}
+	}
+	for i, l := range lists {
+		for _, x := range l {
+			x.Animated = i == 1
+			add(x, i == 2)
+		}
+	}
+	return append(out, sq...), nil
 }
 
 func sgdbHost(u string) bool {
@@ -229,6 +288,8 @@ func ImageExt(b []byte) string {
 		return ".png"
 	case len(s) == 12 && s[:4] == "RIFF" && s[8:] == "WEBP":
 		return ".webp"
+	case strings.HasPrefix(s, "GIF8"):
+		return ".gif"
 	}
 	return ""
 }
@@ -254,8 +315,8 @@ func SGDBDownload(u string) ([]byte, error) {
 		return nil, err
 	}
 	defer r.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(r.Body, 4<<20+1))
-	if err != nil || r.StatusCode != 200 || len(b) > 4<<20 || ImageExt(b) == "" {
+	b, err := io.ReadAll(io.LimitReader(r.Body, 16<<20+1)) // capas animadas passam de 4 MB
+	if err != nil || r.StatusCode != 200 || len(b) > 16<<20 || ImageExt(b) == "" {
 		return nil, errors.New("não consegui baixar a imagem")
 	}
 	return b, nil
@@ -505,7 +566,7 @@ func (g *Engine) SearchCovers(q string) ([]SGDBGame, error) {
 	return r, err
 }
 
-// CoverChoices lista até 30 opções de cada formato.
+// CoverChoices lista até 60 opções de cada formato, com as animadas e outros tamanhos.
 func (g *Engine) CoverChoices(id int64) (map[string][]SGDBImage, error) {
 	k, err := g.sgKey()
 	if err != nil {
@@ -513,8 +574,8 @@ func (g *Engine) CoverChoices(id int64) (map[string][]SGDBImage, error) {
 	}
 	var out [2][]SGDBImage
 	err = each(2, 2, func(i int) error {
-		im, err := SGDBGrids(k, id, i == 1)
-		out[i] = append([]SGDBImage{}, im[:min(len(im), 30)]...)
+		im, err := sgdbList(k, id, i == 1, true)
+		out[i] = append([]SGDBImage{}, im[:min(len(im), 60)]...)
 		return err
 	})
 	return map[string][]SGDBImage{"h": out[0], "v": out[1]}, err

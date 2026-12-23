@@ -18,8 +18,15 @@ class H(http.server.BaseHTTPRequestHandler):
             if self.headers.get("Authorization") != "Bearer chave-sgdb": return self.out(401, {"success": False, "errors": ["Invalid API key"]})
             S["sg"] = S.get("sg", 0) + 1; G = {1: "Corredores de Neon", 2: "Ilha das Nuvens", 3: "Crônicas do Farol II", 4: "Torneio Meia-Noite", 5: "The Legend of Zelda", 6: "Torneio Meia-Noite 2"}
             if "/search/" in p: t = up.unquote(p.split("/autocomplete/")[1]).split()[0].lower(); t = {"corredores": "corredores", "jardim": "xx"}.get(t, t); return self.out(200, {"success": True, "data": [dict(id=i, name=x, types=[], verified=True) for i, x in G.items() if t in x.lower()]})
-            i = int(p.split("/")[-1]); assert q["types"] == "static" and q["nsfw"] == "false"; w, h = map(int, q["dimensions"].split(",")[0].split("x"))
-            return self.out(200, {"success": True, "data": [] if i == 2 and h > w else [dict(id=i * 100 + k, thumb=f"http://127.0.0.1:{PORT}/thumb/{i}-{k}-{w}x{h}.jpg", width=w, height=h) for k in range(S.get("grids", 4))]})
+            i = int(p.split("/")[-1]); assert q["types"] in ("static", "animated") and q["nsfw"] == "false" and "dimensions" not in q; T = lambda k, w, h: dict(id=i * 100 + k, thumb=f"http://127.0.0.1:{PORT}/thumb/{i}-{k % 10}-{w}x{h}.jpg", width=w, height=h)
+            if "/heroes/" in p: return self.out(200, {"success": True, "data": [T(50 + k, 1920, 620) for k in range(2)]}) # banners largos
+            if q["types"] == "animated": return self.out(200, {"success": True, "data": [] if i == 2 else [dict(T(70 + k, 600, 900), url=f"http://127.0.0.1:{PORT}/anim/{i}-{k}.webp") for k in range(2)]})
+            n = S.get("grids", 4); return self.out(200, {"success": True, "data": [x for k in range(n) for x in ([] if i == 2 else [T(k, 600, 900)]) + [T(10 + k, 920, 430)]] + ([] if i == 2 else [T(30, 512, 512)])}) # jogo 2: nenhuma em pé
+        if p.startswith("/anim/"): # capa animada: WebP com quadros
+            import io; from PIL import Image, ImageDraw
+            fr = []
+            for f in range(8): im = Image.new("RGB", (300, 450), (40 + f * 25, 80, 160)); ImageDraw.Draw(im).ellipse([60 + f * 12, 150, 180 + f * 12, 270], fill=(250, 220, 120)); fr.append(im)
+            o = io.BytesIO(); fr[0].save(o, "WEBP", save_all=True, append_images=fr[1:], duration=120, loop=0); return self.out(200, raw=o.getvalue())
         if p.startswith("/thumb/"):
             import io; from PIL import Image, ImageDraw
             i, k, d = p[7:-4].split("-"); w, h = [int(x) // 2 for x in d.split("x")]; i, k = int(i), int(k); im = Image.new("RGB", (w, h), ((i * 67 + k * 31) % 200 + 30, (i * 29 + k * 80) % 170 + 30, (i * 110) % 180 + 50)); g = ImageDraw.Draw(im); g.ellipse([w * .2, h * .2, w * .8, h * .2 + w * .6], fill=(250, 220, 160)); g.polygon([(0, h), (w * .5, h * .55), (w, h)], fill=(20, 30, 50)); g.rectangle([3, 3, w - 4, h - 4], outline=(255, 255, 255), width=4)

@@ -49,6 +49,7 @@ type Local struct {
 	Size             int64
 	SavedAt          int64 // milissegundos; horário do arquivo mais novo
 	Icon             string
+	Dir              string // jogos do Switch: pasta do save dentro do emulador
 }
 
 var pspID = regexp.MustCompile(`^[A-Z]{4}[0-9]{5}`)
@@ -82,6 +83,8 @@ func Classify(kind, rel string) (string, bool) {
 		return dir + name, true
 	case KindSingle:
 		return "tudo", true
+	case KindSwitch:
+		return "", true // o zip inteiro é o save de um jogo
 	}
 	return "", false
 }
@@ -101,6 +104,9 @@ func SafeRel(rel string) bool {
 
 // Scan lê a pasta do emulador e devolve os saves encontrados.
 func Scan(e Emulator, cache *HashCache) (map[string]*Local, error) {
+	if e.Kind == KindSwitch {
+		return scanSwitch(e, cache)
+	}
 	if st, err := os.Stat(e.Path); err != nil || !st.IsDir() {
 		return nil, fmt.Errorf("pasta não encontrada: %s", e.Path)
 	}
@@ -246,9 +252,13 @@ func Pack(e Emulator, l *Local) ([]byte, string, error) {
 	var buf bytes.Buffer
 	z := zip.NewWriter(&buf)
 	hs := make([]string, len(l.Files))
+	root := e.Path
+	if l.Dir != "" {
+		root = l.Dir
+	}
 	for i := range l.Files {
 		f := &l.Files[i]
-		b, err := os.ReadFile(filepath.Join(e.Path, filepath.FromSlash(f.Rel)))
+		b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(f.Rel)))
 		if err != nil {
 			return nil, "", err
 		}
@@ -283,7 +293,7 @@ func Unpack(kind, key, hash string, b []byte) ([]unpacked, error) {
 		if strings.HasSuffix(zf.Name, "/") {
 			continue
 		}
-		if k, ok := Classify(kind, zf.Name); !ok || k != key || !SafeRel(zf.Name) {
+		if k, ok := Classify(kind, zf.Name); !ok || (k != key && kind != KindSwitch) || !SafeRel(zf.Name) || (kind == KindSwitch && switchExtra(zf.Name)) {
 			return nil, fmt.Errorf("backup recusado: arquivo estranho %q", zf.Name)
 		}
 		r, err := zf.Open()

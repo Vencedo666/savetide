@@ -1,4 +1,4 @@
-# SaveTide 0.7.0 (protótipo)
+# SaveTide 0.9.1 (protótipo)
 
 Leva saves de emulador entre PC e Nintendo Switch, com histórico de versões. Por Vencedo.
 
@@ -19,12 +19,36 @@ Os arquivos estão em https://github.com/Vencedo666/savetide/releases/latest.
 
 Isso vale quando o arquivo `google.json` acompanha o programa (veja abaixo). Os dois dispositivos falam direto com o Drive; nenhum depende do outro.
 
+## Jogos do próprio Switch (como um cloud save)
+
+Além de emuladores, o SaveTide guarda os saves dos jogos do console, com histórico, como o cloud save da PS Plus.
+
+1. **Ativar:** Ajustes, Emuladores, **Jogos do Switch**. Escolha o usuário do console.
+2. **Usar:** igual aos emuladores. **X** envia o que mudou e baixa o que veio de outro Switch. **Y** mostra as versões e volta no tempo.
+3. **Outro Switch:** ative lá com o usuário que vai continuar. Abra o jogo uma vez antes, para ele criar o save; depois baixe pelo SaveTide.
+
+Cuidados:
+- **Feche o jogo** (botão Home, X) antes de trocar o save. Com o jogo aberto, o SaveTide recusa.
+- O save atual sempre vai para o cofre antes de ser trocado. A troca só vale no fim: se algo falhar, o save fica como estava.
+- Saves grandes precisam de mais memória: abra o SaveTide **segurando R ao iniciar um jogo**. Pelo álbum, o limite é de 40 MB por save.
+- No PC, sem emulador de Switch configurado, esses jogos aparecem só para consulta (ver, fixar, anotar e apagar versões).
+- Alguns jogos (Animal Crossing, Pokémon e outros com proteção própria) podem recusar um save de outro console. Teste com um jogo simples primeiro.
+
+## Jogos do Switch no emulador do PC (Ryujinx, Eden, Citron, yuzu)
+
+O mesmo save vai do console para o emulador e volta. No cofre, os dois são "Jogos do Switch", pelo ID do jogo.
+
+1. **PC:** Ajustes, Emuladores, "Procurar no PC". Ou "Adicionar", **Jogos do Switch**, e escolha a pasta do emulador (a que tem `bis` ou `nand` dentro; a pasta do programa ou a `portable` também servem).
+2. **Usar:** igual aos outros emuladores. Para baixar, abra o jogo uma vez no emulador antes, para ele criar o save.
+
+Só os arquivos do save cruzam. O que é do emulador fica no PC e nunca vai para o console: `.yuzu_save_size`, o `ExtraData` e a pasta de trabalho do Ryujinx. Save states de emulador não ficam na pasta do save, então também não entram. Com mais de um usuário no emulador, vale o que tem mais jogos.
+
 ## Atualizações
 
 Ao abrir, o SaveTide consulta a página dele no GitHub. Se houver versão nova, mostra as novidades e pergunta se pode atualizar. Nada é instalado sem a sua confirmação.
 
 - **PC:** Ajustes, Sobre, "Buscar atualização". Atualiza também o `savetide.nro` da pasta `switch`, se ela estiver ao lado do programa.
-- **Switch:** Ajustes, "Buscar atualização". O app fecha e reabre já na versão nova.
+- **Switch:** Ajustes, Sobre, "Buscar atualização". O app fecha e reabre já na versão nova.
 
 O arquivo baixado só é usado se o SHA-256 bater com o publicado. O aviso ao abrir pode ser desligado nos mesmos lugares.
 
@@ -32,27 +56,27 @@ O arquivo baixado só é usado se o SHA-256 bater com o publicado. O aviso ao ab
 
 Português ou inglês, com bandeirinha. Começa no idioma do sistema e cada dispositivo tem o seu.
 
-- **PC:** Ajustes, Aparência, Idioma (ou no topo da primeira tela).
-- **Switch:** Ajustes, Idioma (ou **Y** na tela de boas-vindas).
+- **PC:** Ajustes, Aparência e som, Idioma (ou no topo da primeira tela).
+- **Switch:** Ajustes, Aparência e som, Idioma (ou **Y** na tela de boas-vindas).
 
 Os textos em inglês ficam em `pc/ui/en.txt`, um por linha, e valem para os dois programas.
 
 ## Dispositivos
 
-Em Ajustes, Dispositivos, o PC lista quem usa o cofre. **Remover** tira um deles da lista sem perder nada: as versões, anotações e capas que ele enviou passam para o registro deste PC, com o nome de quem enviou. Se o SaveTide for aberto nele de novo, ele volta.
+Em Ajustes, Dispositivos (PC e Switch), aparece quem usa o cofre. Nomes repetidos ganham um código curto, como "Switch (35EA)". **Remover** tira um deles da lista sem perder nada: as versões, anotações e capas que ele enviou passam para o registro de quem removeu, com o nome de quem enviou. Se o SaveTide for aberto nele de novo, ele volta. No PC, o código do Wi-Fi fica recolhido logo abaixo; só quem usa o cofre numa pasta do PC precisa dele.
 
 Perdeu o dispositivo? Remover não basta: tire o acesso dele em `myaccount.google.com/permissions` (os outros vão pedir login outra vez).
 
 ## Música de fundo
 
-- **PC:** Ajustes, Som. Para sozinha quando você troca de janela.
-- **Switch:** Ajustes, Música e Volume da música.
+- **PC:** Ajustes, Aparência e som. Para sozinha quando você troca de janela.
+- **Switch:** Ajustes, Aparência e som, Música de fundo: cada toque sobe o volume; depois de 100%, desliga.
 
 É uma peça original, gerada por `tools/music.py` (precisa de Python com numpy e do ffmpeg).
 
 ## Velocidade e internet
 
-O PC abre na hora com a última lista conhecida e confere o cofre em seguida. Toda ação relê o cofre antes de decidir. Sem internet, a lista continua na tela com um aviso.
+O PC e o Switch abrem na hora com a última lista conhecida e conferem em seguida, sem travar o app. No Switch, a conferência vai por partes (cofre, depois cada emulador): só o jogo ainda não conferido mostra "Conferindo" e espera; ajustes, versões, capas e os outros jogos seguem livres. O código de cada arquivo fica guardado (`hashes.json`), então só o que mudou é relido. Toda ação relê o cofre antes de decidir. Sem internet, a lista continua na tela com um aviso.
 
 ## Para quem distribui: o google.json
 
@@ -67,14 +91,15 @@ Com o app publicado e só a permissão `drive.file` (que o Google não classific
 ## Capas dos jogos (SteamGridDB, opcional)
 
 1. No PC: Ajustes, Capas, "Abrir o site". Entre com a conta Steam e gere a chave da API (grátis).
-2. Cole a chave e clique em Conectar. O Switch recebe a chave pelo cofre.
+2. Cole a chave e clique em Conectar. O Switch recebe a chave pelo cofre. Sem PC? No Switch, Ajustes, Capas, SteamGridDB, e digite a chave.
 
-As capas são buscadas sozinhas, guardadas no cofre e mostradas em todos os dispositivos. Para escolher outra: "Trocar capa" no PC, ou **ZL** (ou tocar na capa) no Switch. A escolha vale em todos os dispositivos. Em Ajustes dá para usar capa em pé, deitada ou a imagem do save.
+As capas são buscadas sozinhas, guardadas no cofre e mostradas em todos os dispositivos. Para escolher outra: "Trocar capa" no PC, ou **ZL** (ou tocar na capa) no Switch. No Switch a janela abre na hora: as miniaturas chegam enquanto você navega, com prévia grande ao lado. Entram capas de qualquer tamanho, as animadas (WebP; animam na capa grande e na prévia, paradas na lista) e, para a capa deitada, os banners largos; as quadradas servem nos dois formatos. A capa automática usa sempre uma estática. Nomes com "×" (como HUNTER×HUNTER) são buscados com "x"; se o save tiver o nome em japonês, busque à mão pelo nome em inglês. A escolha vale em todos os dispositivos. Em Ajustes dá para usar capa em pé, deitada ou a imagem do save.
 
 De onde vem o nome usado na busca:
 
 | Emulador | Origem do nome | Capa automática |
 |---|---|---|
+| Jogos do Switch | Nome oficial do jogo no console | Sim |
 | PPSSPP | Nome oficial gravado pelo jogo no save | Sim |
 | PPSSPP save states | Nome do save normal do mesmo jogo | Sim, se houver save normal |
 | RetroArch, melonDS, mGBA | Nome do arquivo, sem (USA), [!] etc. | Sim, se o arquivo tiver o nome do jogo |
@@ -99,12 +124,12 @@ Feche o jogo no Switch, abra o SaveTide e aperte **X**. No PC, clique em "Sincro
 | A | Ação principal do jogo selecionado |
 | X | Sincronizar tudo |
 | Y | Versões: A restaura, X fixa, Y anota, − apaga |
-| L / R | Filtrar por emulador |
-| ZL | Trocar a capa: A usa, X muda o formato, Y busca outro nome, L/R outro jogo, ZR mais opções, − imagem do save |
-| ZR | Reler o cofre |
-| − / + | Ajustes / sair |
+| L / R | Filtro: todos, pendentes, cada emulador (a ordem, recentes ou A a Z, fica na lista do ZR e em Ajustes, Comportamento) |
+| ZR | Lista: buscar pelo nome, pendentes, cada emulador com seus jogos, atualizar do cofre |
+| ZL | Trocar a capa: A usa, L/R troca o formato (em pé, deitada, imagem do save), Y outro jogo ou outro nome, ZL/ZR página |
+| + / − | Ajustes (abas no alto; L e R trocam a aba) / sair |
 
-No PC: F5 relê o cofre e Esc fecha janelas.
+No PC: F5 relê o cofre e Esc fecha janelas. O botão "Recentes"/"A a Z" ao lado dos filtros muda a ordem da lista. O botão de desligar no topo encerra o programa. Em janela estreita, a lista de jogos fica em cima e os ajustes viram abas na horizontal.
 
 ## Comandos (terminal)
 
@@ -143,12 +168,15 @@ Cofre\saves\ppsspp\Nome do jogo [CÓDIGO]\   todas as versões, em .zip comum
 Cofre\devices\                              diário de cada dispositivo
 %APPDATA%\SaveTide\                         configuração do PC, cópia da lista e das capas
 SD:/switch/savetide/config.json             configuração do Switch
+SD:/switch/savetide/cofre.json              cópia da lista, para abrir na hora
+SD:/switch/savetide/hashes.json             código de cada arquivo, para reler só o que mudou
 ```
 
 Pastas do PPSSPP que o Switch procura: `/switch/ppsspp-nx/PSP/SAVEDATA`, `/switch/ppsspp/config/ppsspp/PSP/SAVEDATA` e `/retroarch/cores/savefiles/PPSSPP/PSP/SAVEDATA`, além de uma busca no cartão.
 
 ## Limites desta versão
 
+- Saves de "dados do console" (raros) ficam só no Switch; não vão para os emuladores do PC.
 - Trocar o tipo de cofre começa um histórico novo; as versões antigas continuam no cofre antigo.
 - A conexão Wi-Fi com o PC usa código, mas não é criptografada. Use só na rede de casa.
 - A chave do SteamGridDB fica no diário do PC, dentro do cofre.
@@ -166,6 +194,7 @@ cd switch  && make            (devkitPro com switch-portlibs)
 cd pc      && go test ./...   (testes do núcleo)
 switch/tests/cross.py         (Switch contra PC, em Linux)
 switch/tests/cross_drive.py   (os dois contra um Google Drive simulado)
+switch/tests/native.py        (saves dos jogos do Switch, dois consoles simulados)
 switch/tests/speed.py         (tempo e número de pedidos das ações comuns)
 ```
 
